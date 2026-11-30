@@ -9,11 +9,12 @@ import {
   GRID_WIDTH,
   GRID_HEIGHT,
   TOTAL_CELLS,
-  DOCK_SIZE,
   CellType,
   Coordinates,
+  DockingHubConfig,
   FieldStatistics,
   DOCKING_HUBS,
+  createHubFromCenter,
 } from './types';
 
 export class FieldGrid {
@@ -21,16 +22,31 @@ export class FieldGrid {
   public readonly height: number = GRID_HEIGHT;
   public readonly totalCells: number = TOTAL_CELLS;
   private readonly data: Uint8Array;
+  private readonly priorityData: Uint8Array;
+  private readonly demandData: Uint8Array;
+  private dockHubs: DockingHubConfig[];
 
-  constructor(existingBuffer?: Uint8Array) {
+  constructor(
+    existingBuffer?: Uint8Array,
+    existingPriority?: Uint8Array,
+    existingDemand?: Uint8Array,
+    existingDocks?: readonly DockingHubConfig[]
+  ) {
+    this.dockHubs = (existingDocks ?? DOCKING_HUBS).map((h) => ({
+      ...h,
+      centerCoordinates: { ...h.centerCoordinates },
+    }));
     if (existingBuffer) {
       if (existingBuffer.length !== TOTAL_CELLS) {
         throw new Error(`Buffer length mismatch: expected ${TOTAL_CELLS}, got ${existingBuffer.length}`);
       }
       this.data = new Uint8Array(existingBuffer);
+      this.priorityData = existingPriority ? new Uint8Array(existingPriority) : new Uint8Array(TOTAL_CELLS).fill(1);
+      this.demandData = existingDemand ? new Uint8Array(existingDemand) : new Uint8Array(TOTAL_CELLS).fill(1);
     } else {
       this.data = new Uint8Array(TOTAL_CELLS);
-      // Default initialized to UNCOV_CROP (0)
+      this.priorityData = new Uint8Array(TOTAL_CELLS).fill(1);
+      this.demandData = new Uint8Array(TOTAL_CELLS).fill(1);
     }
   }
 
@@ -58,14 +74,75 @@ export class FieldGrid {
   }
 
   /**
-   * Checks whether the coordinate falls within any 3x3 corner docking hub
+   * Returns active 3x3 docking hubs on this grid
+   */
+  public getDockHubs(): readonly DockingHubConfig[] {
+    return this.dockHubs;
+  }
+
+  /**
+   * Replaces docking hub positions cleanly, restoring old pads to UNCOV_CROP and stamping new ones
+   */
+  public setDockHubs(hubs: readonly DockingHubConfig[]): void {
+    for (const oldHub of this.dockHubs) {
+      for (let dy = 0; dy < oldHub.height; dy++) {
+        for (let dx = 0; dx < oldHub.width; dx++) {
+          const x = oldHub.startX + dx;
+          const y = oldHub.startY + dy;
+          if (this.getCell(x, y) === CellType.DOCKING_HUB) {
+            this.setCell(x, y, CellType.UNCOV_CROP);
+            const idx = this.getIndex(x, y);
+            this.priorityData[idx] = 1;
+            this.demandData[idx] = 1;
+          }
+        }
+      }
+    }
+    this.dockHubs = hubs.map((h) => ({
+      ...h,
+      centerCoordinates: { ...h.centerCoordinates },
+    }));
+    this.applyDockingHubs();
+  }
+
+  /**
+   * Relocates a single 3x3 docking hub to center (cx, cy) if it does not overlap another hub
+   */
+  public relocateDock(dockIndex: number, cx: number, cy: number): boolean {
+    if (dockIndex < 0 || dockIndex >= this.dockHubs.length) return false;
+    const clampedX = Math.max(1, Math.min(this.width - 2, Math.round(cx)));
+    const clampedY = Math.max(1, Math.min(this.height - 2, Math.round(cy)));
+
+    for (let i = 0; i < this.dockHubs.length; i++) {
+      if (i === dockIndex) continue;
+      const other = this.dockHubs[i].centerCoordinates;
+      if (Math.abs(other.x - clampedX) <= 2 && Math.abs(other.y - clampedY) <= 2) {
+        return false; // Prevent overlapping 3x3 pads
+      }
+    }
+
+    const old = this.dockHubs[dockIndex];
+    const nextHub = createHubFromCenter(old.id, old.name, clampedX, clampedY);
+    const updated = this.dockHubs.map((h, idx) => (idx === dockIndex ? nextHub : h));
+    this.setDockHubs(updated);
+    return true;
+  }
+
+  /**
+   * Checks whether the coordinate falls within any active 3x3 docking hub
    */
   public isDockZone(x: number, y: number): boolean {
-    const isLeft = x < DOCK_SIZE;
-    const isRight = x >= this.width - DOCK_SIZE;
-    const isTop = y < DOCK_SIZE;
-    const isBottom = y >= this.height - DOCK_SIZE;
-    return (isLeft || isRight) && (isTop || isBottom);
+    for (const hub of this.dockHubs) {
+      if (
+        x >= hub.startX &&
+        x < hub.startX + hub.width &&
+        y >= hub.startY &&
+        y < hub.startY + hub.height
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -118,12 +195,15 @@ export class FieldGrid {
    * Stencils the four 3x3 Docking Hubs into the grid corners
    */
   public applyDockingHubs(): void {
-    for (const hub of DOCKING_HUBS) {
+    for (const hub of this.dockHubs) {
       for (let dy = 0; dy < hub.height; dy++) {
         for (let dx = 0; dx < hub.width; dx++) {
           const x = hub.startX + dx;
           const y = hub.startY + dy;
           this.setCell(x, y, CellType.DOCKING_HUB);
+          const idx = this.getIndex(x, y);
+          this.priorityData[idx] = 0;
+          this.demandData[idx] = 0;
         }
       }
     }
@@ -200,18 +280,45 @@ export class FieldGrid {
     };
   }
 
+  public getPriorityByIndex(index: number): number {
+    return this.priorityData[index] ?? 1;
+  }
+
+  public setPriorityByIndex(index: number, val: number): void {
+    if (index >= 0 && index < this.totalCells) {
+      this.priorityData[index] = val;
+    }
+  }
+
+  public getDemandByIndex(index: number): number {
+    return this.demandData[index] ?? 1;
+  }
+
+  public setDemandByIndex(index: number, val: number): void {
+    if (index >= 0 && index < this.totalCells) {
+      this.demandData[index] = val;
+    }
+  }
+
   /**
-   * Direct read-only access to underlying 1D Uint8Array
+   * Direct access to underlying 1D Uint8Array (for zero-copy read/benchmarking)
    */
   public getRawData(): Uint8Array {
     return this.data;
   }
 
   /**
+   * Returns an isolated copy of the underlying 1D Uint8Array
+   */
+  public cloneRawData(): Uint8Array {
+    return new Uint8Array(this.data);
+  }
+
+  /**
    * Deep copy of the field grid
    */
   public clone(): FieldGrid {
-    return new FieldGrid(this.data);
+    return new FieldGrid(this.data, this.priorityData, this.demandData, this.dockHubs);
   }
 
   /**
@@ -219,6 +326,8 @@ export class FieldGrid {
    */
   public clear(): void {
     this.data.fill(CellType.UNCOV_CROP);
+    this.priorityData.fill(1);
+    this.demandData.fill(1);
     this.applyDockingHubs();
   }
 }

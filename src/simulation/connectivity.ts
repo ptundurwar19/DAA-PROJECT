@@ -5,39 +5,24 @@
  */
 
 import { FieldGrid } from './FieldGrid';
-import { DOCKING_HUBS, ConnectivityValidationResult, Coordinates } from './types';
+import { CellType, ConnectivityValidationResult, Coordinates } from './types';
 
 export function validateFieldConnectivity(grid: FieldGrid): ConnectivityValidationResult {
   const W = grid.width;
   const H = grid.height;
   const visited = new Uint8Array(grid.totalCells);
+  const hubs = grid.getDockHubs();
 
-  // Identify seed point: Alpha Dock Center (1, 1)
-  const seedHub = DOCKING_HUBS[0];
+  // Identify seed point: First Docking Hub Center
+  const seedHub = hubs[0];
   const startX = seedHub.centerCoordinates.x;
   const startY = seedHub.centerCoordinates.y;
+  const alphaTraversable = grid.isTraversable(startX, startY);
 
-  if (!grid.isTraversable(startX, startY)) {
-    return {
-      isValid: false,
-      docksConnected: false,
-      unreachableTraversableCount: grid.getStatistics().traversableCells,
-      connectedComponentCount: 0,
-      dockReachability: { TL: false, TR: false, BL: false, BR: false },
-      message: 'Alpha docking hub center is obstructed.',
-    };
-  }
-
-  // BFS Queue using flat Uint16Array for zero-garbage memory allocation
+  // BFS Queue using flat Int16Array for zero-garbage memory allocation
   const queue = new Int16Array(grid.totalCells * 2);
   let head = 0;
   let tail = 0;
-
-  const startIndex = grid.getIndex(startX, startY);
-  visited[startIndex] = 1;
-  queue[tail++] = startX;
-  queue[tail++] = startY;
-
   let reachableCount = 0;
 
   const deltas: [number, number][] = [
@@ -47,21 +32,28 @@ export function validateFieldConnectivity(grid: FieldGrid): ConnectivityValidati
     [-1, 0], // W
   ];
 
-  while (head < tail) {
-    const cx = queue[head++];
-    const cy = queue[head++];
-    reachableCount++;
+  if (alphaTraversable) {
+    const startIndex = grid.getIndex(startX, startY);
+    visited[startIndex] = 1;
+    queue[tail++] = startX;
+    queue[tail++] = startY;
 
-    for (const [dx, dy] of deltas) {
-      const nx = cx + dx;
-      const ny = cy + dy;
+    while (head < tail) {
+      const cx = queue[head++];
+      const cy = queue[head++];
+      reachableCount++;
 
-      if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
-        const nIndex = ny * W + nx;
-        if (visited[nIndex] === 0 && grid.isTraversable(nx, ny)) {
-          visited[nIndex] = 1;
-          queue[tail++] = nx;
-          queue[tail++] = ny;
+      for (const [dx, dy] of deltas) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+          const nIndex = ny * W + nx;
+          if (visited[nIndex] === 0 && grid.isTraversable(nx, ny)) {
+            visited[nIndex] = 1;
+            queue[tail++] = nx;
+            queue[tail++] = ny;
+          }
         }
       }
     }
@@ -76,7 +68,7 @@ export function validateFieldConnectivity(grid: FieldGrid): ConnectivityValidati
   };
 
   let allDocksReachable = true;
-  for (const hub of DOCKING_HUBS) {
+  for (const hub of hubs) {
     const hubIndex = grid.getIndex(hub.centerCoordinates.x, hub.centerCoordinates.y);
     const reachable = visited[hubIndex] === 1;
     dockReachability[hub.id] = reachable;
@@ -88,7 +80,7 @@ export function validateFieldConnectivity(grid: FieldGrid): ConnectivityValidati
   // Count total traversable cells in entire grid
   let totalTraversable = 0;
   for (let i = 0; i < grid.totalCells; i++) {
-    if (grid.getCellByIndex(i) !== 1) { // not OBSTACLE
+    if (grid.getCellByIndex(i) !== CellType.OBSTACLE) {
       totalTraversable++;
     }
   }
@@ -134,7 +126,9 @@ export function validateFieldConnectivity(grid: FieldGrid): ConnectivityValidati
   const isValid = allDocksReachable && unreachableTraversableCount === 0;
 
   let message = 'All 4 docking hubs & crop alleys are 100% interconnected.';
-  if (!allDocksReachable) {
+  if (!alphaTraversable) {
+    message = 'Alpha docking hub center is obstructed.';
+  } else if (!allDocksReachable) {
     message = 'Partition detected: One or more docking hubs are topologically isolated.';
   } else if (unreachableTraversableCount > 0) {
     message = `Docks connected, but ${unreachableTraversableCount} trapped internal cell(s) detected.`;

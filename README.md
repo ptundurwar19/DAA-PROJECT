@@ -1,103 +1,66 @@
-# 🛰️ UAV Precision Agriculture Simulation Engine
+# 🛰️ Multi-UAV Coverage Path Planning V3 (CS3212 DAA Research Workbench)
 
-A high-performance algorithmic simulation of Autonomous Drone (UAV) Precision Agriculture and Area Coverage Path Planning (CCPP), built for **CS3212: Design and Analysis of Algorithms (DAA)**.
-
-[![Vite](https://img.shields.io/badge/Vite-6.1-646CFF?logo=vite&logoColor=white)](https://vitejs.dev/)
-[![React](https://img.shields.io/badge/React-19.0-61DAFB?logo=react&logoColor=black)](https://react.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![TailwindCSS](https://img.shields.io/badge/Tailwind-4.0-06B6D4?logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
+A dual-runtime (**Native ISO C++14** + **Headless TypeScript / React 19**) simulation and benchmarking engine for **Energy-Aware, Wind-Adaptive, Fault-Tolerant Multi-UAV Precision Agriculture**, built for **CS3212: Design and Analysis of Algorithms (DAA)**.
 
 ---
 
-## 📌 Project Overview
+## 🎯 Realistic Research Problem Solved
 
-This project simulates multi-rotor drone fleets executing precision spraying and canopy inspection across complex agricultural environments. 
+Standard grid coverage demos treat every step as equal cost. Real multi-rotor agricultural UAV fleets face four coupled operational constraints:
 
-The core simulation is built with **zero external runtime dependencies** in the algorithmic layer, utilizing flat typed arrays (`Uint8Array`, `Int16Array`) to maximize cache locality and achieve zero-allocation per frame execution.
-
----
-
-## 🧠 Key Algorithmic Components
-
-### 1. Graph Traversal & Connectivity (BFS)
-- **Algorithm:** Breadth-First Search (BFS) in $\mathcal{O}(V + E)$ where $V \le 1600$ cells and $E \le 6400$ directed edges.
-- **Purpose:** Verifies traversability across the $40 \times 40$ field grid and ensures reachability between all four corner docking hubs (Alpha, Bravo, Charlie, Delta) before dispatching sorties.
-- **Memory Optimization:** Uses flat typed arrays as an allocation-free circular queue.
-
-### 2. Deterministic Procedural Field Generation
-- **Mulberry32 PRNG:** 32-bit pseudo-random number generator for seeded, reproducible obstacle generation.
-- **Topologies Supported:**
-  - **Open Acreage:** Randomized obstacle clusters, irrigation pivots, and crop patches.
-  - **Structured Orchard:** Parallel tree rows, headlands, windbreaks, and orthogonal trellis systems.
-
-### 3. Memory Layout & Cache Locality
-- Grid represented as a 1D contiguous `Uint8Array(1600)` mapped via $\text{Index} = y \times 40 + x$.
-- Low memory footprint ($\approx 1.6 \text{ KB}$ per grid state), enabling instant headless verification and fast frame rates.
+1. **Anisotropic Wind Drift:** Flying upwind burns significantly more energy than crosswind or tailwind flight.
+2. **90° Yaw Turn Penalty:** Frequent turns drain multi-rotor battery via deceleration/re-acceleration.
+3. **Pest / Blight Hotspots:** High-urgency infection clusters carry $3\times$ priority and $2\times$ spray tank demand, requiring low hotspot response latency.
+4. **Dock Contention & Mid-Mission Failures:** Single-pad charging depots cause hover-wait penalties under concurrent returns, and drone failures/No-Fly Zones require zero-restart dynamic re-partitioning.
 
 ---
 
-## 🛠️ Tech Stack
+## 🧠 5 DAA Paradigms Compared (Units I–VI)
 
-- **Core & Algorithms:** TypeScript (pure headless engine)
-- **Frontend / Visualization:** React 19, HTML5 Canvas
-- **Build & Dev Tool:** Vite
-- **Styling & UI:** Tailwind CSS v4, Lucide React
-- **Verification Engine:** Node.js + tsx runner
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-- Node.js (v18.0 or higher recommended)
-- npm or yarn
-
-### 1. Installation
-Clone the repository and install dependencies:
-```bash
-git clone https://github.com/ptundurwar19/DAA-PROJECT.git
-cd DAA-PROJECT
-npm install
-```
-
-### 2. Running the Interactive Simulation
-Launch the development server:
-```bash
-npm run dev
-```
-Open your browser at the local URL shown in your terminal (typically `http://localhost:5173`).
-
-### 3. Headless Verification Suite
-Run the automated academic verification suite in pure Node.js (tests determinism, memory allocation, and BFS reachability):
-```bash
-npm run test:headless
-```
-
-### 4. Production Build
-```bash
-npm run build
-```
+| Algorithm | DAA Units | Core Mechanism |
+| :--- | :--- | :--- |
+| **`GREEDY_BASELINE`** | Units I & IV | Uncoordinated nearest-frontier + unweighted BFS dock return |
+| **`DIJKSTRA_SWEEP`** | Units I & IV | Fixed lawnmower sweep over Voronoi sectors + unweighted bypass |
+| **`ASTAR_BACKTRACK`** | Units I & IV | `(x, y, heading)` Wind/Turn-Penalized A* + straight-first DFS backtracking |
+| **`DP_HELD_KARP`** | Units III & VI | Exact $O(K^2 \cdot 2^K)$ Held-Karp Bitmask TSP DP + 0/1 Knapsack sortie packing |
+| **`PROPOSED_FLOW_STC_V3`** | Units I–VI | Edmonds-Karp flow balancing & Min-Cut analysis + crosswind outward-inward strips + $O(1)$ Reverse-Dijkstra energy oracle + contention-aware docking + live fault recovery |
 
 ---
 
-## 📁 Project Architecture
+## ⚙️ Project Architecture
 
 ```
 DAA PROJECT/
+├── cpp/
+│   ├── include/
+│   │   ├── types.hpp          # Bit-exact Mulberry32, wind & energy physics
+│   │   ├── grid.hpp           # 1600-byte FieldGrid, BFS validator, Open/Orchard/Hotspots
+│   │   ├── graph_algos.hpp    # Reverse Dijkstra Oracle, Wind-A*, Edmonds-Karp Min-Cut, Held-Karp DP
+│   │   └── planners.hpp       # All 5 planners + contention & mid-flight fault recovery
+│   └── src/main.cpp           # Native C++14 CLI (--verify, --benchmark, --compare-json)
 ├── src/
-│   ├── environments/         # Field generators (Open Acreage, Structured Orchard)
-│   ├── runner/               # Headless Node.js test & verification suite
-│   ├── simulation/           # Core DAA logic (BFS, FieldGrid, Mulberry32 PRNG, Types)
-│   ├── ui/                   # React components (CanvasField, ControlDeck, TelemetryHUD)
-│   ├── index.css
-│   └── main.tsx
-├── index.html
-├── package.json
-├── tsconfig.json
-└── vite.config.ts
+│   ├── environments/          # Open Acreage, Structured Orchard, Pest Hotspots
+│   ├── simulation/            # Zero-DOM TS mirror (maxFlow, dpSortie, astar, stc, planners)
+│   ├── runner/                # Headless Node.js verification & multi-seed CSV benchmark
+│   └── ui/                    # Minimal React 19 workbench + live C++14 bridge
+└── vite.config.ts             # /api/cpp-compare middleware bridge to cpp/uav_v3.exe
 ```
 
 ---
 
-## 👥 Authors
-- **Paras Tundurwar** ([@ptundurwar19](https://github.com/ptundurwar19))
+## 🚀 Build, Verification & Benchmarking
+
+### Native C++14 Engine (`MinGW g++ -O3 -std=c++14`)
+```bash
+npm run cpp:test        # Compile C++14 binary and run verification suite
+npm run cpp:benchmark   # Run 30-seed 5-algorithm native C++14 benchmark
+```
+
+### TypeScript Verification, Benchmark & Interactive UI
+```bash
+npm install
+npm run test:headless   # Run pure Node.js Milestone 1-3 verification suite
+npm run benchmark       # Run 20-seed TS benchmark (add -- --csv for CSV output)
+npm run build           # TypeScript strict check + Vite production build
+npm run dev             # Launch interactive demo (with live C++14 bridge)
+```

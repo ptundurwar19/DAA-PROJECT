@@ -7,9 +7,10 @@
  */
 
 import { FieldGrid } from '../simulation/FieldGrid';
-import { CellType, DOCK_SIZE, GRID_WIDTH, GRID_HEIGHT } from '../simulation/types';
+import { CellType, DOCK_SIZE, DockingHubConfig, GRID_WIDTH, GRID_HEIGHT } from '../simulation/types';
 import { SeededRNG } from '../simulation/rng';
 import { validateFieldConnectivity } from '../simulation/connectivity';
+import { stampPestHotspots } from './hotspotField';
 
 export interface OrchardFieldOptions {
   seed: number;
@@ -19,6 +20,8 @@ export interface OrchardFieldOptions {
   passageFrequency?: number;
   /** Additional non-convex barrier clusters. Default 2 */
   barrierClusters?: number;
+  withHotspots?: boolean;
+  customDocks?: readonly DockingHubConfig[];
 }
 
 export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGrid {
@@ -27,10 +30,15 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
     rowSpacing = 3,
     passageFrequency = 0.35,
     barrierClusters = 2,
+    withHotspots = true,
+    customDocks,
   } = options;
 
   const rng = new SeededRNG(seed);
   const grid = new FieldGrid();
+  if (customDocks) {
+    grid.setDockHubs(customDocks);
+  }
   grid.clear();
 
   // Half-dimensions for 4-quadrant symmetry
@@ -70,37 +78,79 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
     }
   }
 
-  // 3. Recursive backtracking sub-maze / non-convex features in selected blocks
-  // Carve recursive paths in a 6x6 interior sector to create realistic non-convex foliage blocks
-  const carveRecursiveAlley = (cx: number, cy: number, depth: number) => {
+  // 3. Recursive backtracking non-convex canopy/hedgerow pockets
+  // Places connected L/U-shaped non-convex barrier segments in interior sectors, then carves cross-paths
+  const placeNonConvexCluster = (cx: number, cy: number, depth: number) => {
     if (depth <= 0) return;
     const dirs: [number, number][] = [
       [0, -1], [1, 0], [0, 1], [-1, 0]
     ];
     const shuffledDirs = rng.shuffle(dirs);
 
+    if (!isProtectedInQuadrant(cx, cy) && !isArterialCorridor(cx, cy)) {
+      setQ(cx, cy, 1);
+    }
+
     for (const [dx, dy] of shuffledDirs) {
-      const nx = cx + dx * 2;
-      const ny = cy + dy * 2;
+      const nx = cx + dx;
+      const ny = cy + dy;
       if (
-        nx >= 5 && nx < halfW - 3 &&
+        nx >= 6 && nx < halfW - 3 &&
         ny >= 5 && ny < halfH - 3 &&
         !isProtectedInQuadrant(nx, ny) &&
         !isArterialCorridor(nx, ny)
       ) {
-        if (getQ(nx, ny) === 1) {
-          setQ(nx, ny, 0); // Open crop
-          setQ(cx + dx, cy + dy, 0); // Remove intermediate obstacle
-          carveRecursiveAlley(nx, ny, depth - 1);
+        if (getQ(nx, ny) === 0 && rng.chance(0.55)) {
+          setQ(nx, ny, 1);
+          placeNonConvexCluster(nx, ny, depth - 1);
+          break; // Grow a single winding non-convex arm per cluster
         }
       }
     }
   };
 
   for (let c = 0; c < barrierClusters; c++) {
-    const rx = rng.nextInt(6, halfW - 6);
-    const ry = rng.nextInt(6, halfH - 6);
-    carveRecursiveAlley(rx, ry, 6);
+    const rx = rng.nextInt(6, halfW - 5);
+    const ry = rng.nextInt(5, halfH - 5);
+    placeNonConvexCluster(rx, ry, 4);
+  }
+
+  // Ensure every open cell in the quadrant is reachable from arterial corridor (halfW - 1, halfH - 1)
+  // before mirroring, preserving exact 4-quadrant symmetry and 100% field connectivity.
+  const qVisited = new Uint8Array(halfW * halfH);
+  const qQueue = new Int16Array(halfW * halfH * 2);
+  let qHead = 0;
+  let qTail = 0;
+  const seedX = halfW - 1;
+  const seedY = halfH - 1;
+  qVisited[seedY * halfW + seedX] = 1;
+  qQueue[qTail++] = seedX;
+  qQueue[qTail++] = seedY;
+  const dirs4: [number, number][] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
+  while (qHead < qTail) {
+    const qx = qQueue[qHead++];
+    const qy = qQueue[qHead++];
+    for (const [dx, dy] of dirs4) {
+      const nx = qx + dx;
+      const ny = qy + dy;
+      if (nx >= 0 && nx < halfW && ny >= 0 && ny < halfH) {
+        const idx = ny * halfW + nx;
+        if (qVisited[idx] === 0 && getQ(nx, ny) === 0) {
+          qVisited[idx] = 1;
+          qQueue[qTail++] = nx;
+          qQueue[qTail++] = ny;
+        }
+      }
+    }
+  }
+
+  for (let y = 0; y < halfH; y++) {
+    for (let x = 0; x < halfW; x++) {
+      if (getQ(x, y) === 0 && qVisited[y * halfW + x] === 0) {
+        setQ(x, y, 1); // Seal unreachable micro-pocket cleanly within canopy block
+      }
+    }
   }
 
   // 4. Mirror the 20x20 quadrant to all 4 quadrants (40x40 total)
@@ -148,7 +198,20 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
   clearDeparture(GRID_WIDTH - 1 - DOCK_SIZE, GRID_HEIGHT - 2, -1, 0, 3);
   clearDeparture(GRID_WIDTH - 2, GRID_HEIGHT - 1 - DOCK_SIZE, 0, -1, 3);
 
-  // Re-apply dock hubs cleanly
+  // Re-apply active dock hubs cleanly and clear 1-cell clearance ring around custom docks
+  if (customDocks) {
+    for (const h of grid.getDockHubs()) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const cx = h.centerCoordinates.x + dx;
+          const cy = h.centerCoordinates.y + dy;
+          if (grid.isInBounds(cx, cy) && grid.getCell(cx, cy) === CellType.OBSTACLE) {
+            grid.setCell(cx, cy, CellType.UNCOV_CROP);
+          }
+        }
+      }
+    }
+  }
   grid.applyDockingHubs();
 
   // 6. Connectivity validation & automatic repair if an obstacle isolated any sector
@@ -166,6 +229,10 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
     }
     grid.applyDockingHubs();
     validation = validateFieldConnectivity(grid);
+  }
+
+  if (withHotspots) {
+    stampPestHotspots(grid, seed);
   }
 
   return grid;

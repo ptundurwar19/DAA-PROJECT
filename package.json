@@ -7,6 +7,10 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "test:headless": "tsx src/runner/headlessVerification.ts",
+    "benchmark": "tsx src/runner/benchmark.ts",
+    "cpp:build": "g++ -O3 -std=c++14 -Wall -Wextra -Icpp/include cpp/src/main.cpp -o cpp/uav_v3.exe",
+    "cpp:test": "npm run cpp:build && cpp\\uav_v3.exe --verify",
+    "cpp:benchmark": "npm run cpp:build && cpp\\uav_v3.exe --benchmark --seeds 30",
     "preview": "vite preview"
   },
   "dependencies": {

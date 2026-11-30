@@ -6,32 +6,43 @@
  */
 
 import { FieldGrid } from '../simulation/FieldGrid';
-import { CellType, DOCK_SIZE } from '../simulation/types';
+import { CellType, DockingHubConfig } from '../simulation/types';
 import { SeededRNG } from '../simulation/rng';
 import { validateFieldConnectivity } from '../simulation/connectivity';
+import { stampPestHotspots } from './hotspotField';
 
 export interface OpenFieldOptions {
   seed: number;
   /** Number of sparse obstacles (irrigation towers/pylons), 0 to 20. Default 8 */
   sparsePylonCount?: number;
+  withHotspots?: boolean;
+  customDocks?: readonly DockingHubConfig[];
 }
 
 export function generateOpenAcreage(options: OpenFieldOptions): FieldGrid {
-  const { seed, sparsePylonCount = 8 } = options;
+  const { seed, sparsePylonCount = 8, withHotspots = true, customDocks } = options;
   const rng = new SeededRNG(seed);
   const grid = new FieldGrid();
 
-  // 1. Fill entire grid with UNCOV_CROP (0)
+  if (customDocks) {
+    grid.setDockHubs(customDocks);
+  }
+
+  // 1. Fill entire grid with UNCOV_CROP (0) and stamp active docking hubs
   grid.clear();
 
-  // 2. Protect 3x3 docking hubs and 2-cell buffer clearance zones around them
+  // 2. Protect active 3x3 docking hubs and 2-cell buffer clearance zones around them
+  const hubs = grid.getDockHubs();
   const isProtectedArea = (x: number, y: number): boolean => {
-    const margin = DOCK_SIZE + 2; // 5 cells from corners
-    const isLeft = x < margin;
-    const isRight = x >= grid.width - margin;
-    const isTop = y < margin;
-    const isBottom = y >= grid.height - margin;
-    return (isLeft || isRight) && (isTop || isBottom);
+    for (const h of hubs) {
+      if (
+        Math.abs(x - h.centerCoordinates.x) <= 2 &&
+        Math.abs(y - h.centerCoordinates.y) <= 2
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
 
   // 3. Place sparse isolated physical obstacles (irrigation towers, weather masts, pylons)
@@ -73,6 +84,10 @@ export function generateOpenAcreage(options: OpenFieldOptions): FieldGrid {
   if (!validation.isValid) {
     // Failsafe: if an obstacle caused disconnection, revert to clear
     grid.clear();
+  }
+
+  if (withHotspots) {
+    stampPestHotspots(grid, seed);
   }
 
   return grid;

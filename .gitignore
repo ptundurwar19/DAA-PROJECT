@@ -9,6 +9,8 @@ dist-ssr/
 
 # Build caches & logs
 *.local
+*.exe
+*.o
 tsconfig.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*

@@ -26,6 +26,13 @@ export interface Coordinates {
 
 export type TopologyType = 'OPEN_ACREAGE' | 'STRUCTURED_ORCHARD';
 
+export type DockLayoutPreset =
+  | 'CORNERS'
+  | 'MID_EDGES'
+  | 'CENTRAL_CROSS'
+  | 'OPTIMIZED'
+  | 'CUSTOM';
+
 export interface DockingHubConfig {
   id: 'TL' | 'TR' | 'BL' | 'BR';
   name: string;
@@ -36,44 +43,54 @@ export interface DockingHubConfig {
   centerCoordinates: Coordinates;
 }
 
+export function createHubFromCenter(
+  id: 'TL' | 'TR' | 'BL' | 'BR',
+  name: string,
+  cx: number,
+  cy: number
+): DockingHubConfig {
+  const clampedX = Math.max(1, Math.min(GRID_WIDTH - 2, Math.round(cx)));
+  const clampedY = Math.max(1, Math.min(GRID_HEIGHT - 2, Math.round(cy)));
+  return {
+    id,
+    name,
+    startX: clampedX - 1,
+    startY: clampedY - 1,
+    width: DOCK_SIZE,
+    height: DOCK_SIZE,
+    centerCoordinates: { x: clampedX, y: clampedY },
+  };
+}
+
 export const DOCKING_HUBS: DockingHubConfig[] = [
-  {
-    id: 'TL',
-    name: 'Alpha Dock (North-West)',
-    startX: 0,
-    startY: 0,
-    width: DOCK_SIZE,
-    height: DOCK_SIZE,
-    centerCoordinates: { x: 1, y: 1 },
-  },
-  {
-    id: 'TR',
-    name: 'Bravo Dock (North-East)',
-    startX: GRID_WIDTH - DOCK_SIZE,
-    startY: 0,
-    width: DOCK_SIZE,
-    height: DOCK_SIZE,
-    centerCoordinates: { x: GRID_WIDTH - 2, y: 1 },
-  },
-  {
-    id: 'BL',
-    name: 'Charlie Dock (South-West)',
-    startX: 0,
-    startY: GRID_HEIGHT - DOCK_SIZE,
-    width: DOCK_SIZE,
-    height: DOCK_SIZE,
-    centerCoordinates: { x: 1, y: GRID_HEIGHT - 2 },
-  },
-  {
-    id: 'BR',
-    name: 'Delta Dock (South-East)',
-    startX: GRID_WIDTH - DOCK_SIZE,
-    startY: GRID_HEIGHT - DOCK_SIZE,
-    width: DOCK_SIZE,
-    height: DOCK_SIZE,
-    centerCoordinates: { x: GRID_WIDTH - 2, y: GRID_HEIGHT - 2 },
-  },
+  createHubFromCenter('TL', 'Alpha Dock', 1, 1),
+  createHubFromCenter('TR', 'Bravo Dock', GRID_WIDTH - 2, 1),
+  createHubFromCenter('BL', 'Charlie Dock', 1, GRID_HEIGHT - 2),
+  createHubFromCenter('BR', 'Delta Dock', GRID_WIDTH - 2, GRID_HEIGHT - 2),
 ];
+
+export function getDockPresetHubs(preset: Exclude<DockLayoutPreset, 'CUSTOM' | 'OPTIMIZED'>): DockingHubConfig[] {
+  if (preset === 'MID_EDGES') {
+    return [
+      createHubFromCenter('TL', 'Alpha Dock', Math.floor(GRID_WIDTH / 2), 1),
+      createHubFromCenter('TR', 'Bravo Dock', GRID_WIDTH - 2, Math.floor(GRID_HEIGHT / 2)),
+      createHubFromCenter('BL', 'Charlie Dock', 1, Math.floor(GRID_HEIGHT / 2)),
+      createHubFromCenter('BR', 'Delta Dock', Math.floor(GRID_WIDTH / 2), GRID_HEIGHT - 2),
+    ];
+  }
+  if (preset === 'CENTRAL_CROSS') {
+    return [
+      createHubFromCenter('TL', 'Alpha Dock', 13, 13),
+      createHubFromCenter('TR', 'Bravo Dock', 26, 13),
+      createHubFromCenter('BL', 'Charlie Dock', 13, 26),
+      createHubFromCenter('BR', 'Delta Dock', 26, 26),
+    ];
+  }
+  return DOCKING_HUBS.map((h) => ({
+    ...h,
+    centerCoordinates: { ...h.centerCoordinates },
+  }));
+}
 
 export interface FieldStatistics {
   totalCells: number;

@@ -46,6 +46,7 @@ interface ControlDeckProps {
   selectedRaceAlgos: PlannerAlgorithm[];
   onToggleRaceAlgo: (algo: PlannerAlgorithm) => void;
   dockPreset: DockLayoutPreset;
+  dockCount: number;
   onSelectDockPreset: (preset: Exclude<DockLayoutPreset, 'CUSTOM'>) => void;
   dockAssignments: number[];
   onSetDockAssignments: (next: number[]) => void;
@@ -102,6 +103,7 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
   selectedRaceAlgos,
   onToggleRaceAlgo,
   dockPreset,
+  dockCount,
   onSelectDockPreset,
   dockAssignments,
   onSetDockAssignments,
@@ -154,14 +156,18 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
     { label: 'Gusty W', dir: 3, str: 0.45 },
   ];
 
-  const dockPresets: { id: Exclude<DockLayoutPreset, 'CUSTOM'>; label: string }[] = [
-    { id: 'SINGLE_DOCK', label: '1 Dock (Small Farm)' },
+  const multiDockPresets: { id: Exclude<DockLayoutPreset, 'CUSTOM'>; label: string }[] = [
     { id: 'CORNERS', label: 'Corners' },
     { id: 'MID_EDGES', label: 'Mid-Edges' },
     { id: 'CENTRAL_CROSS', label: 'Central' },
     { id: 'OPTIMIZED', label: 'k-Median Opt' },
   ];
-  const activeDockCount = dockPreset === 'SINGLE_DOCK' ? 1 : 4;
+  const singleDockPresets: { id: Exclude<DockLayoutPreset, 'CUSTOM'>; label: string }[] = [
+    { id: 'SINGLE_DOCK', label: 'Center (19,19)' },
+    { id: 'OPTIMIZED', label: '1-Median Opt' },
+  ];
+  const activeDockCount = dockCount;
+  const singleDockEnabled = activeDockCount === 1;
 
   const dockSlotLabels = ['A', 'B', 'C', 'D'];
   const windShiftEnabled = Boolean(windConfig.shiftAtTick && windConfig.shiftAtTick > 0);
@@ -335,8 +341,20 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
             <MapPin className="w-3 h-3 text-cyan-400" />
             <span>Depots:</span>
           </span>
+          <button
+            type="button"
+            onClick={() => onSelectDockPreset(singleDockEnabled ? 'CORNERS' : 'SINGLE_DOCK')}
+            className={`px-2 py-1 rounded-lg border transition-colors font-semibold ${
+              singleDockEnabled
+                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
+            }`}
+            title="Enable or disable 1-Dock mode for Single UAV or Multi-UAV Fleet"
+          >
+            Single Dock: {singleDockEnabled ? 'ON (1 Hub)' : 'OFF (4 Hubs)'}
+          </button>
           <div className="flex bg-slate-950 p-0.5 rounded-lg border border-slate-800">
-            {dockPresets.map((dp) => (
+            {(singleDockEnabled ? singleDockPresets : multiDockPresets).map((dp) => (
               <button
                 key={dp.id}
                 type="button"
@@ -352,7 +370,7 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
             ))}
           </div>
 
-          {simMode === 'FLEET' && activeDockCount > 1 && (
+          {simMode === 'FLEET' && !singleDockEnabled && (
             <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800">
               <span className="px-1.5 text-slate-500">Launch:</span>
               {Array.from({ length: isSingleTab ? 1 : fleetSize }, (_, uIdx) => {
@@ -388,9 +406,9 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
               )}
             </div>
           )}
-          {simMode === 'FLEET' && activeDockCount === 1 && (
+          {singleDockEnabled && (
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-              All UAVs Launch Dock A (Single-Dock Indian Farm)
+              {isSingleTab ? 'Single UAV @ Dock A' : 'All UAVs Launch Dock A (1-Dock Farm)'}
             </span>
           )}
         </div>

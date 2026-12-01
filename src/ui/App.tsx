@@ -191,6 +191,14 @@ export const App: React.FC = () => {
   customDocksRef.current = customDocks;
   const dockPresetRef = useRef<DockLayoutPreset>(dockPreset);
   dockPresetRef.current = dockPreset;
+  const singleModeDockPrefRef = useRef<{ preset: Exclude<DockLayoutPreset, 'CUSTOM'>; singleDock: boolean }>({
+    preset: 'SINGLE_DOCK',
+    singleDock: true,
+  });
+  const fleetModeDockPrefRef = useRef<{ preset: Exclude<DockLayoutPreset, 'CUSTOM'>; singleDock: boolean }>({
+    preset: 'CORNERS',
+    singleDock: false,
+  });
 
   useEffect(() => {
     if (topology === 'CUSTOM_FIELD') return;
@@ -771,9 +779,15 @@ export const App: React.FC = () => {
     [preRuleGrid, scoutEnabled]
   );
 
-  const handleSelectDockPreset = (preset: Exclude<DockLayoutPreset, 'CUSTOM'>) => {
+  const applyDockPreset = (
+    preset: Exclude<DockLayoutPreset, 'CUSTOM'>,
+    saveToTab?: 'SINGLE' | 'FLEET',
+    forceOptSingleDock?: boolean
+  ) => {
     setMoveDockIndex(null);
-    const targetOptK = dockPreset === 'SINGLE_DOCK' ? 1 : customDocks.length;
+    const useSingleOpt =
+      preset === 'OPTIMIZED' ? (forceOptSingleDock ?? customDocks.length === 1) : preset === 'SINGLE_DOCK';
+    const targetOptK = useSingleOpt ? 1 : 4;
     const nextHubs =
       preset === 'OPTIMIZED'
         ? optimizeDockLocationsKMedian(preRuleGrid, targetOptK)
@@ -792,15 +806,49 @@ export const App: React.FC = () => {
         : buildTopologyGrid(topology, seed, nextHubs);
     setRawBaseGrid(next);
     setCustomDocks(nextHubs.map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } })));
-    if (preset === 'SINGLE_DOCK') {
+    if (nextHubs.length === 1) {
       setDockAssignments([0, 0, 0, 0]);
-    } else if (dockPreset === 'SINGLE_DOCK') {
+    } else if (customDocks.length === 1) {
       setDockAssignments([0, 1, 2, 3]);
     }
     setDockPreset(preset);
+    const pref = { preset, singleDock: nextHubs.length === 1 };
+    if (saveToTab === 'SINGLE' || (!saveToTab && topTab === 'SINGLE')) {
+      singleModeDockPrefRef.current = pref;
+    } else if (saveToTab === 'FLEET' || (!saveToTab && topTab === 'FLEET')) {
+      fleetModeDockPrefRef.current = pref;
+    }
     setFrameIndex(0);
     setIsPlaying(false);
     setComparisonRows(null);
+  };
+
+  const handleSelectDockPreset = (preset: Exclude<DockLayoutPreset, 'CUSTOM'>) => {
+    applyDockPreset(preset);
+  };
+
+  const handleSwitchUavModeTab = (nextTab: 'SINGLE' | 'FLEET') => {
+    if (topTab === 'SINGLE' || topTab === 'FLEET') {
+      const fallbackPreset: Exclude<DockLayoutPreset, 'CUSTOM'> =
+        dockPreset === 'CUSTOM' ? (customDocks.length === 1 ? 'SINGLE_DOCK' : 'CORNERS') : dockPreset;
+      const pref = { preset: fallbackPreset, singleDock: customDocks.length === 1 };
+      if (topTab === 'SINGLE') {
+        singleModeDockPrefRef.current = pref;
+      } else {
+        fleetModeDockPrefRef.current = pref;
+      }
+    }
+    setTopTab(nextTab);
+    setMoveDockIndex(null);
+    const savedPref =
+      nextTab === 'SINGLE' ? singleModeDockPrefRef.current : fleetModeDockPrefRef.current;
+    const expectedDockCount = savedPref.singleDock ? 1 : 4;
+    if (savedPref.preset !== dockPreset || expectedDockCount !== customDocks.length) {
+      applyDockPreset(savedPref.preset, nextTab, savedPref.singleDock);
+    } else {
+      setFrameIndex(0);
+      setIsPlaying(false);
+    }
   };
 
   const handleClearToOpenCrop = () => {
@@ -1028,12 +1076,7 @@ export const App: React.FC = () => {
           <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 font-mono text-xs gap-1">
             <button
               type="button"
-              onClick={() => {
-                setTopTab('SINGLE');
-                setFrameIndex(0);
-                setIsPlaying(false);
-                setMoveDockIndex(null);
-              }}
+              onClick={() => handleSwitchUavModeTab('SINGLE')}
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg transition-colors ${
                 topTab === 'SINGLE'
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold'
@@ -1046,11 +1089,7 @@ export const App: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => {
-                setTopTab('FLEET');
-                setFrameIndex(0);
-                setIsPlaying(false);
-              }}
+              onClick={() => handleSwitchUavModeTab('FLEET')}
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg transition-colors ${
                 topTab === 'FLEET'
                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold'
@@ -1393,6 +1432,7 @@ export const App: React.FC = () => {
               selectedRaceAlgos={selectedRaceAlgos}
               onToggleRaceAlgo={handleToggleRaceAlgo}
               dockPreset={dockPreset}
+              dockCount={customDocks.length}
               onSelectDockPreset={handleSelectDockPreset}
               dockAssignments={dockAssignments}
               onSetDockAssignments={(next) => {

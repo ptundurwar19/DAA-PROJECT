@@ -42,6 +42,7 @@ export type DesignerBrush =
   | 'CLEAR_ALL'
   | 'CROP_LOW'
   | 'CROP'
+  | 'MID_TREE'
   | 'DENSE_VRA'
   | 'HOTSPOT'
   | 'FALLOW'
@@ -119,9 +120,18 @@ export const DESIGNER_BRUSHES: BrushMeta[] = [
     id: 'CROP',
     group: 'CROP',
     label: 'Crop 1x',
-    hint: 'Standard crop canopy (1.0x spray dose)',
+    hint: 'Standard ground crop (1.0x spray dose)',
     activeClass: 'text-emerald-200 border-emerald-500/60 bg-emerald-500/20',
     icon: <Sprout className="w-3 h-3 text-emerald-400" />,
+  },
+  {
+    id: 'MID_TREE',
+    group: 'CROP',
+    label: 'Mid Tree',
+    hotkey: 'M',
+    hint: 'Sprayable mid-sized tree (~3m canopy, +2 alt clearance, 2.0x foliar dose; NOT an obstacle) — Hotkey: M',
+    activeClass: 'text-emerald-100 border-green-400/70 bg-green-600/25',
+    icon: <Trees className="w-3 h-3 text-green-300" />,
   },
   {
     id: 'CROP_LOW',

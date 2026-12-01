@@ -14,6 +14,7 @@ import {
   HEADING_DELTAS,
   UAVSnapshot,
   UAV_COLORS,
+  WEATHER_PRESETS,
   WindConfig,
 } from '../simulation/plannerTypes';
 import { BrushShape, DesignerBrush, ToolMode } from './FieldDesignerBar';
@@ -59,6 +60,7 @@ const HOTKEY_TO_BRUSH: Record<string, DesignerBrush> = {
   k: 'OBS_ROCK',
   s: 'PRE_TREATED',
   r: 'CLEAR_ALL',
+  m: 'MID_TREE',
   h: 'HOTSPOT',
   d: 'DENSE_VRA',
   l: 'CROP_LOW',
@@ -485,6 +487,7 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
           switch (cell) {
             case CellType.UNCOV_CROP: {
               const isAlt = (x + y) % 2 === 0;
+              const canopyTier = grid.getCanopyHeightByIndex(idx);
               if (dosage >= 1.5 && dosage < 2.5) {
                 ctx.fillStyle = isAlt ? '#115e59' : '#0f766e';
               } else if (dosage <= 0.6) {
@@ -493,9 +496,22 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
                 ctx.fillStyle = isAlt ? '#14532d' : '#166534';
               }
               ctx.fillRect(px, py, cellSize, cellSize);
-              // Subtle planted crop-row canopy strip highlight
-              ctx.fillStyle = 'rgba(74, 222, 128, 0.13)';
-              ctx.fillRect(px + cellSize * 0.08, py + cellSize * 0.28, cellSize * 0.84, cellSize * 0.44);
+              if (canopyTier > 0) {
+                // Mid-sized sprayable orchard/shrub crown ring (overfly & spray target)
+                ctx.fillStyle = canopyTier >= 2 ? 'rgba(34, 197, 94, 0.28)' : 'rgba(34, 197, 94, 0.16)';
+                ctx.beginPath();
+                ctx.arc(px + cellSize * 0.5, py + cellSize * 0.5, cellSize * 0.39, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = canopyTier >= 2 ? '#86efac' : '#4ade80';
+                ctx.lineWidth = 1.25;
+                ctx.beginPath();
+                ctx.arc(px + cellSize * 0.5, py + cellSize * 0.5, cellSize * 0.37, 0, Math.PI * 2);
+                ctx.stroke();
+              } else {
+                // Subtle planted crop-row canopy strip highlight
+                ctx.fillStyle = 'rgba(74, 222, 128, 0.13)';
+                ctx.fillRect(px + cellSize * 0.08, py + cellSize * 0.28, cellSize * 0.84, cellSize * 0.44);
+              }
 
               if (dosage >= 2.5 || prio >= 3) {
                 ctx.fillStyle = 'rgba(244, 63, 94, 0.38)';
@@ -1161,6 +1177,7 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
   const hoveredPrio = hoveredCoords ? grid.getPriorityByIndex(hoveredIdx) : 1;
   const hoveredDosage = hoveredCoords ? grid.getDosageByIndex(hoveredIdx) : 1;
   const hoveredElev = hoveredCoords ? grid.getElevationByIndex(hoveredIdx) : 0;
+  const hoveredCanopy = hoveredCoords ? grid.getCanopyHeightByIndex(hoveredIdx) : 0;
   const hoveredObsKind = hoveredCoords ? grid.getObstacleKindByIndex(hoveredIdx) : ObstacleKind.NONE;
   const hoveredDockIdx = hoveredCoords ? grid.getDockIndexAt(hoveredCoords.x, hoveredCoords.y) : -1;
   const hoveredScout = hoveredCoords && scoutMap ? scoutMap.cells[hoveredIdx] : null;
@@ -1332,16 +1349,22 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
           </div>
         )}
 
-        {!compact && windConfig && (
-          <div className="absolute top-2 right-2 px-2.5 py-1 bg-slate-900/90 border border-slate-700/80 rounded-lg text-[11px] font-mono text-sky-300 flex items-center gap-1.5 pointer-events-none">
-            <Wind className="w-3 h-3" />
-            <span>
-              {windConfig.windStrength > 0
-                ? `Wind ${WIND_LABELS[windConfig.windDirection]} ${Math.round(windConfig.windStrength * 100)}%`
-                : 'Calm'}
-            </span>
-          </div>
-        )}
+        {!compact && windConfig && (() => {
+          const wPreset = WEATHER_PRESETS[windConfig.weatherPreset ?? (windConfig.windStrength === 0 ? 'CLEAR_CALM' : 'MODERATE_BREEZE')];
+          const tempC = windConfig.tempCelsius ?? wPreset.tempCelsius;
+          const rh = windConfig.humidityPercent ?? wPreset.humidityPercent;
+          return (
+            <div className="absolute top-2 right-2 px-2.5 py-1 bg-slate-900/90 border border-slate-700/80 rounded-lg text-[11px] font-mono text-sky-300 flex items-center gap-1.5 pointer-events-none">
+              <Wind className="w-3 h-3" />
+              <span>
+                {wPreset.shortLabel} • {tempC}°C {rh}%RH •{' '}
+                {windConfig.windStrength > 0
+                  ? `${WIND_LABELS[windConfig.windDirection]} ${Math.round(windConfig.windStrength * 100)}%`
+                  : 'Calm'}
+              </span>
+            </div>
+          );
+        })()}
 
         {!compact && hoveredCoords && (
           <div className="absolute bottom-2 left-2 px-2.5 py-1 bg-slate-900/95 border border-slate-700/80 rounded-lg text-[11px] font-mono pointer-events-none text-slate-200 flex flex-wrap items-center gap-2.5">
@@ -1372,7 +1395,9 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
             {!dockPreviewCenter && (
               <span className="text-slate-300">
                 {hoveredCellType === CellType.UNCOV_CROP &&
-                  (hoveredDosage >= 2.5 || hoveredPrio >= 3
+                  (hoveredCanopy > 0
+                    ? `Mid Tree (~${hoveredCanopy >= 2 ? 3 : 2}m, ${hoveredDosage.toFixed(1)}x spray${hoveredPrio >= 3 ? ', Prio 3' : ''})`
+                    : hoveredDosage >= 2.5 || hoveredPrio >= 3
                     ? `Hotspot (${hoveredDosage.toFixed(1)}x dose, Prio 3)`
                     : hoveredDosage >= 1.5
                     ? `High Need (${hoveredDosage.toFixed(1)}x dose)`
@@ -1394,7 +1419,9 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
             {hoveredScout && (
               <span className="text-emerald-300">NDVI:{hoveredScout.ndvi.toFixed(2)}</span>
             )}
-            <span className="text-sky-300">z:{hoveredElev * 3}m</span>
+            <span className="text-sky-300">
+              z:{hoveredElev * 3}m{hoveredCanopy > 0 ? ` (+${hoveredCanopy}m canopy)` : ''}
+            </span>
           </div>
         )}
       </div>
@@ -1426,6 +1453,10 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
           <span className="flex items-center gap-1">
             <span className="w-2.5 h-2.5 rounded-sm bg-[#166534]" />
             <span>Crop</span>
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-full bg-[#0f766e] border border-[#86efac]" />
+            <span>Mid Tree (Spray)</span>
           </span>
           <span className="flex items-center gap-1">
             <span className="w-2.5 h-2.5 rounded-full bg-[#fb7185]" />

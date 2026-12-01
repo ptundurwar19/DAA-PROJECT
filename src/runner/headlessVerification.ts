@@ -10,7 +10,7 @@ import { validateFieldConnectivity, findShortestPathBFS } from '../simulation/co
 import { DockEnergyOracle, findWindTurnPathAStar } from '../simulation/astar';
 import { computeDockMinCutEdmondsKarp, optimizeDockLocationsKMedian } from '../simulation/maxFlow';
 import { packSortieKnapsackDP } from '../simulation/dpSortie';
-import { ALL_ALGORITHMS, DEFAULT_ENERGY_CONFIG, DEFAULT_WIND_CONFIG } from '../simulation/plannerTypes';
+import { ALL_ALGORITHMS, DEFAULT_ENERGY_CONFIG, DEFAULT_WIND_CONFIG, WEATHER_PRESETS } from '../simulation/plannerTypes';
 import { compareAlgorithmsOnField, runCoverageMission } from '../simulation/planners';
 import {
   analyzeFieldAndRecommendPlanner,
@@ -351,6 +351,56 @@ assert(optSingle.length === 1, 'optimizeDockLocationsKMedian(grid, 1) must retur
 
 console.log(
   `[TEST 13] ✓ 1-Dock Small Farm (SINGLE_DOCK, 1-UAV & 3-UAV contention + 1-median opt) verified.`
+);
+
+// Test 14: Sprayable Mid-Sized Tree Canopies (NOT Obstacles) & Weather Condition Physics
+const midTreeStats = orchardField.getStatistics();
+assert(midTreeStats.midCanopyCells > 0, 'Structured Orchard must contain sprayable mid-sized tree canopy cells');
+
+const orchardScout = generateMockScoutMap(openField, 55, 'MIXED_ORCHARD_SCAN');
+const orchardFert = compileScoutMapToFieldGrid(openField, orchardScout, 'FERTILIZER', 'STRICT_OBSTACLE');
+const orchardWeed = compileScoutMapToFieldGrid(openField, orchardScout, 'WEEDICIDE', 'STRICT_OBSTACLE');
+assert(
+  orchardFert.grid.getStatistics().midCanopyCells > 0 && orchardWeed.grid.getStatistics().midCanopyCells === 0,
+  'Fertilizer mode must target mid-sized orchard trees as UNCOV_CROP while Weedicide protects them'
+);
+
+const canopyGrid = new FieldGrid();
+canopyGrid.clear();
+canopyGrid.setCanopyHeight(15, 15, 2);
+canopyGrid.setElevation(15, 15, 2);
+assert(canopyGrid.getFlightElevation(15, 15) === 4, 'getFlightElevation must combine terrain + canopy height');
+
+const calmRes = runCoverageMission(openField, {
+  algorithm: 'BOUSTROPHEDON_SWEEP',
+  fleetSize: 4,
+  windConfig: { ...DEFAULT_WIND_CONFIG, ...WEATHER_PRESETS.CLEAR_CALM, weatherPreset: 'CLEAR_CALM' },
+  recordFrames: false,
+});
+const hotRes = runCoverageMission(openField, {
+  algorithm: 'BOUSTROPHEDON_SWEEP',
+  fleetSize: 4,
+  windConfig: { ...DEFAULT_WIND_CONFIG, ...WEATHER_PRESETS.HOT_ARID, weatherPreset: 'HOT_ARID' },
+  recordFrames: false,
+});
+const mistRes = runCoverageMission(openField, {
+  algorithm: 'BOUSTROPHEDON_SWEEP',
+  fleetSize: 4,
+  windConfig: { ...DEFAULT_WIND_CONFIG, ...WEATHER_PRESETS.HUMID_MIST, weatherPreset: 'HUMID_MIST' },
+  recordFrames: false,
+});
+assert(
+  calmRes.metrics.isComplete && hotRes.metrics.isComplete && mistRes.metrics.isComplete,
+  'All weather condition simulations must complete 100% coverage'
+);
+assert(
+  hotRes.metrics.totalEnergy > calmRes.metrics.totalEnergy &&
+    hotRes.metrics.driftLossUnits > mistRes.metrics.driftLossUnits,
+  'HOT_ARID weather must consume more energy and have higher spray drift than CLEAR_CALM/HUMID_MIST'
+);
+
+console.log(
+  `[TEST 14] ✓ Sprayable Mid-Sized Tree Canopies (Fertilizer vs Weedicide) & Weather Physics (Clear/Mist/Hot) verified.`
 );
 
 console.log('\n================================================================');

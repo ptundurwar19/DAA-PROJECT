@@ -375,15 +375,16 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (maxFrameIndex === 0 || frameIndex < maxFrameIndex) return;
+    const weatherTag = windConfig.weatherPreset ?? (windConfig.windStrength > 0 ? 'BREEZE' : 'CLEAR');
     const windLabel =
       windConfig.windStrength > 0
-        ? `${['N', 'E', 'S', 'W'][windConfig.windDirection]} ${Math.round(windConfig.windStrength * 100)}%`
-        : 'Calm';
+        ? `${weatherTag} ${['N', 'E', 'S', 'W'][windConfig.windDirection]} ${Math.round(windConfig.windStrength * 100)}%`
+        : weatherTag;
     const dockSig = customDocks
       .map((h) => `${h.centerCoordinates.x},${h.centerCoordinates.y}`)
       .join(';');
     const dockAssignSig = dockAssignments.slice(0, effectiveFleetSize).join(',');
-    const physicsSig = `${batteryCapacity}|${tankCapacity}|${slopeClimbEnergy}|${payloadWeightFactor}|${obstacleFlightRule}|${windConfig.shiftAtTick ?? 0}`;
+    const physicsSig = `${batteryCapacity}|${tankCapacity}|${slopeClimbEnergy}|${payloadWeightFactor}|${obstacleFlightRule}|${windConfig.shiftAtTick ?? 0}|${windConfig.batteryDrainMult ?? 1}|${windConfig.driftMult ?? 1}`;
 
     if (activeSimMode === 'FLEET') {
       const nfzSig = dynamicNfz ? `${dynamicNfz.tick}:${dynamicNfz.cells.length}` : '0';
@@ -519,12 +520,21 @@ export const App: React.FC = () => {
             grid.setPriorityByIndex(idx, 1);
             grid.setDosageByIndex(idx, 0.5);
             grid.setPreTreatedMaskByIndex(idx, false);
+            grid.setCanopyHeightByIndex(idx, 0);
             break;
           case 'CROP':
             grid.setCell(x, y, CellType.UNCOV_CROP);
             grid.setPriorityByIndex(idx, 1);
             grid.setDosageByIndex(idx, 1.0);
             grid.setPreTreatedMaskByIndex(idx, false);
+            grid.setCanopyHeightByIndex(idx, 0);
+            break;
+          case 'MID_TREE':
+            grid.setCell(x, y, CellType.UNCOV_CROP);
+            grid.setPriorityByIndex(idx, 2);
+            grid.setDosageByIndex(idx, 2.0);
+            grid.setPreTreatedMaskByIndex(idx, false);
+            grid.setCanopyHeightByIndex(idx, 2);
             break;
           case 'DENSE_VRA':
             grid.setCell(x, y, CellType.UNCOV_CROP);
@@ -565,6 +575,7 @@ export const App: React.FC = () => {
             grid.setPriorityByIndex(idx, 1);
             grid.setDosageByIndex(idx, 1.0);
             grid.setPreTreatedMaskByIndex(idx, false);
+            grid.setCanopyHeightByIndex(idx, 0);
             break;
           case 'ELEV_UP':
             grid.setElevation(x, y, grid.getElevation(x, y) + 1);
@@ -1501,6 +1512,7 @@ export const App: React.FC = () => {
                   hover: 0,
                 }
               }
+              windConfig={windConfig}
               uavs={summarySourceFrame?.uavs ?? []}
               activeAlgorithm={activeSimMode === 'FLEET' ? algorithm : raceLeadAlgo}
               finalMetrics={

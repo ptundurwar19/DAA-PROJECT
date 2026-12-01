@@ -30,6 +30,7 @@ export interface SerializedField {
   preTreatedMask?: number[];
   obstacleKinds?: number[];
   elevation: number[];
+  canopyHeight?: number[];
   docks: { id: 'TL' | 'TR' | 'BL' | 'BR'; name: string; cx: number; cy: number }[];
 }
 
@@ -44,6 +45,7 @@ export class FieldGrid {
   private readonly preTreatedMaskData: Uint8Array; // 1 = already sprayed or protected plant (even if OBSTACLE)
   private readonly obstacleKindData: Uint8Array; // ObstacleKind enum per cell
   private readonly elevationData: Uint8Array;
+  private readonly canopyHeightData: Uint8Array; // 0 = ground crop, 1 = mid shrub/sapling (~2m), 2 = mid orchard tree (~3m)
   private dockHubs: DockingHubConfig[];
 
   constructor(
@@ -54,7 +56,8 @@ export class FieldGrid {
     existingElevation?: Uint8Array,
     existingDosageTenths?: Uint8Array,
     existingPreTreatedMask?: Uint8Array,
-    existingObstacleKinds?: Uint8Array
+    existingObstacleKinds?: Uint8Array,
+    existingCanopyHeight?: Uint8Array
   ) {
     this.dockHubs = (existingDocks ?? DOCKING_HUBS).map((h) => ({
       ...h,
@@ -73,6 +76,9 @@ export class FieldGrid {
         : new Uint8Array(TOTAL_CELLS).fill(1);
       this.elevationData = existingElevation
         ? new Uint8Array(existingElevation)
+        : new Uint8Array(TOTAL_CELLS).fill(0);
+      this.canopyHeightData = existingCanopyHeight
+        ? new Uint8Array(existingCanopyHeight)
         : new Uint8Array(TOTAL_CELLS).fill(0);
       if (existingDosageTenths) {
         this.dosageTenthsData = new Uint8Array(existingDosageTenths);
@@ -106,6 +112,7 @@ export class FieldGrid {
       this.preTreatedMaskData = new Uint8Array(TOTAL_CELLS);
       this.obstacleKindData = new Uint8Array(TOTAL_CELLS);
       this.elevationData = new Uint8Array(TOTAL_CELLS).fill(0);
+      this.canopyHeightData = new Uint8Array(TOTAL_CELLS).fill(0);
     }
   }
 
@@ -224,6 +231,7 @@ export class FieldGrid {
         this.priorityData[idx] = 0;
         this.demandData[idx] = 0;
         this.dosageTenthsData[idx] = 0;
+        this.canopyHeightData[idx] = 0;
         if (value === CellType.OBSTACLE) {
           if (obstacleKind !== undefined) {
             this.obstacleKindData[idx] = obstacleKind;
@@ -270,7 +278,10 @@ export class FieldGrid {
         this.priorityData[index] = 0;
         this.demandData[index] = 0;
         this.dosageTenthsData[index] = 0;
+        this.canopyHeightData[index] = 0;
         this.preTreatedMaskData[index] = value === CellType.PRE_TREATED ? 1 : 0;
+      } else if (value === CellType.OBSTACLE) {
+        this.canopyHeightData[index] = 0;
       } else if (value === CellType.UNCOV_CROP) {
         this.preTreatedMaskData[index] = 0;
         if (this.dosageTenthsData[index] === 0) {
@@ -300,6 +311,7 @@ export class FieldGrid {
           this.dosageTenthsData[idx] = 0;
           this.preTreatedMaskData[idx] = 0;
           this.obstacleKindData[idx] = ObstacleKind.NONE;
+          this.canopyHeightData[idx] = 0;
         }
       }
     }
@@ -336,6 +348,7 @@ export class FieldGrid {
     let flightTrails = 0;
     let hotspotCells = 0;
     let denseCanopyCells = 0;
+    let midCanopyCells = 0;
     let lightDoseCells = 0;
     let totalSprayDemand = 0;
     let maxElevation = 0;
@@ -352,6 +365,7 @@ export class FieldGrid {
           uncoveredCrop++;
           const dose = this.getDosageByIndex(i);
           totalSprayDemand += dose;
+          if (this.canopyHeightData[i] > 0) midCanopyCells++;
           if (this.priorityData[i] >= 3 || dose >= 2.5) hotspotCells++;
           else if (dose >= 1.5) denseCanopyCells++;
           else if (dose < 0.9) lightDoseCells++;
@@ -398,6 +412,7 @@ export class FieldGrid {
       traversableCells: traversable,
       hotspotCells,
       denseCanopyCells,
+      midCanopyCells,
       lightDoseCells,
       totalSprayDemand,
       maxElevation,
@@ -515,6 +530,39 @@ export class FieldGrid {
     }
   }
 
+  /** Sprayable mid-sized canopy tier: 0 = ground crop, 1 = shrub/sapling (~2m), 2 = mid-sized tree (~3m) */
+  public getCanopyHeight(x: number, y: number): number {
+    if (!this.isInBounds(x, y)) return 0;
+    return this.canopyHeightData[this.getIndex(x, y)] ?? 0;
+  }
+
+  public getCanopyHeightByIndex(index: number): number {
+    return this.canopyHeightData[index] ?? 0;
+  }
+
+  public setCanopyHeight(x: number, y: number, tier: number): void {
+    if (this.isInBounds(x, y)) {
+      this.setCanopyHeightByIndex(this.getIndex(x, y), tier);
+    }
+  }
+
+  public setCanopyHeightByIndex(index: number, tier: number): void {
+    if (index >= 0 && index < this.totalCells) {
+      this.canopyHeightData[index] = Math.max(0, Math.min(2, Math.round(tier)));
+    }
+  }
+
+  /** Effective UAV flight altitude level combining ground terrain + sprayable canopy height */
+  public getFlightElevation(x: number, y: number): number {
+    if (!this.isInBounds(x, y)) return 0;
+    const idx = this.getIndex(x, y);
+    return (this.elevationData[idx] ?? 0) + (this.canopyHeightData[idx] ?? 0);
+  }
+
+  public getFlightElevationByIndex(index: number): number {
+    return (this.elevationData[index] ?? 0) + (this.canopyHeightData[index] ?? 0);
+  }
+
   public getRawData(): Uint8Array {
     return this.data;
   }
@@ -532,7 +580,8 @@ export class FieldGrid {
       this.elevationData,
       this.dosageTenthsData,
       this.preTreatedMaskData,
-      this.obstacleKindData
+      this.obstacleKindData,
+      this.canopyHeightData
     );
   }
 
@@ -567,6 +616,7 @@ export class FieldGrid {
     this.preTreatedMaskData.fill(0);
     this.obstacleKindData.fill(ObstacleKind.NONE);
     this.elevationData.fill(0);
+    this.canopyHeightData.fill(0);
     this.applyDockingHubs();
   }
 
@@ -582,6 +632,7 @@ export class FieldGrid {
       preTreatedMask: Array.from(this.preTreatedMaskData),
       obstacleKinds: Array.from(this.obstacleKindData),
       elevation: Array.from(this.elevationData),
+      canopyHeight: Array.from(this.canopyHeightData),
       docks: this.dockHubs.map((h) => ({
         id: h.id,
         name: h.name,
@@ -613,7 +664,8 @@ export class FieldGrid {
       Array.isArray(obj.elevation) ? Uint8Array.from(obj.elevation) : undefined,
       Array.isArray(obj.dosageTenths) ? Uint8Array.from(obj.dosageTenths) : undefined,
       Array.isArray(obj.preTreatedMask) ? Uint8Array.from(obj.preTreatedMask) : undefined,
-      Array.isArray(obj.obstacleKinds) ? Uint8Array.from(obj.obstacleKinds) : undefined
+      Array.isArray(obj.obstacleKinds) ? Uint8Array.from(obj.obstacleKinds) : undefined,
+      Array.isArray(obj.canopyHeight) ? Uint8Array.from(obj.canopyHeight) : undefined
     );
   }
 }

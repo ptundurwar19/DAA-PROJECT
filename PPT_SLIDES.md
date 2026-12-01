@@ -17,17 +17,17 @@
 - **Our Problem Statement:**
   - Route `1–4` agricultural UAVs over a `40×40` (`1,600`-cell) realistic farm (`UNCOV_CROP` beds + `FALLOW` tractor furrows & headlands) with **`1` or `4` docking hubs** to achieve **100% coverage** under:
     1. **Finite Battery (`170 E`) & Tank (`80 L`):** Multi-sortie refilling without pad queue hover delays.
-    2. **Diverse Obstacles:** No-Fly Zones (NFZ), Tree Hedgerows, Power Pylons, Boulders, and Protected Plants.
-    3. **Coupled Agricultural Conditions:** Wind drift, elevation slope (`0–6`), payload weight drop, VRA dosages (`0.5x–3x`), and dynamic mid-flight faults/NFZs.
+    2. **Plant Canopy Heights & Obstacles:** Distinguish ground crops (`0m`) from **sprayable mid-sized trees** (`~2–3m` fruit canopy, non-obstacle) and hard keep-out tall barriers (NFZ, windbreaks `>= 3.2m`, pylons, boulders).
+    3. **Live Weather & Field Conditions:** Temperature/humidity/wind regimes (`Clear`, `Breeze`, `Humid Mist`, `Hot 38°C`, `Gusty`, `Storm`), terrain slopes (`0–6`), VRA dosages (`0.5x–3x`), and mid-flight faults/NFZs.
 
 ---
 
 ## Slide 3: Field Scenarios & Physical Energy Model
-- **Coupled Step Energy Model:**
-  $$\text{Energy} = (\text{Base} \times \text{Wind} + \text{Slope}) \times (1 + 0.28 \cdot \text{TankRatio}) + \text{90° Turn} + \text{Spray} + \text{HoverWait}$$
-- **5 Realistic Row-Crop Farm Topologies + 1-Dock Small Farm Mode:**
+- **Coupled Step Energy Model (Ground Slope + Canopy Clearance + Weather Drag):**
+  $$\text{Energy} = (\text{Base} \times \text{Wind} \times \text{WeatherDrag} + \text{AltClimb}) \times (1 + 0.28 \cdot \text{TankRatio}) + \text{90° Turn} + \text{Spray} + \text{HoverWait}$$
+- **5 Realistic Row-Crop Farm Topologies + 1-Dock (Smallholder) & Multi-Dock Modes:**
   1. **Row-Crop Commercial Farm (`OPEN_ACREAGE`)**: Horizontal crop beds + `FALLOW` tractor furrows + `6` pylons.
-  2. **Structured Orchard (`STRUCTURED_ORCHARD`)**: `[Tree Hedgerow | Crop Bed | Pruning Aisle]` bays + central canopy.
+  2. **Structured Orchard (`STRUCTURED_ORCHARD`)**: Sprayable **mid-sized fruit tree rows (`canopy +1`, `2x` dose)** beside `FALLOW` pruning aisles and tall windbreak barriers.
   3. **Spot-Spray Pest Patches (`PATCHY_HOTSPOTS`)**: `15` isolated planted plots with `55%` urgent blight hotspots (`3x` priority).
   4. **Terraced Hillside Maze (`TERRACED_MAZE`)**: Stepped stone retaining walls (`elev 0..3`) with staggered gates.
   5. **Sloped Contour Row-Crops (`SLOPED_VRA_TERRAIN`)**: Concentric hillside terraces (`elev 0..6`), `FALLOW` contour bunds & `2x–3x` VRA zones.
@@ -76,8 +76,8 @@
 - **Engine & Verification:**
   - Deterministic `Mulberry32` PRNG, BFS connectivity auto-repair, and **13/13** headless verification suites (`100%` coverage invariant).
 - **Workbench Capabilities:**
-  - **1-Dock (`SINGLE_DOCK`) & 4-Dock Presets + k-Median Depot Optimization:** Switch between smallholder central `1-Dock` and commercial `4-Dock` layouts (`k = 1` or `4`).
-  - **Interactive Field & Scout Modes:** Paint obstacles/elevations/VRA zones; switch **Fertilizer / Pesticide / Weedicide** Scout maps and `STRICT` vs `OVERFLY_LOW` flight rules.
+  - **1-Dock (`SINGLE_DOCK`) Default for Single UAV + ON/OFF Toggle:** Defaults Single UAV to `1` depot with interactive `1-Dock ON/OFF` switching across Single & Multi-UAV Fleet, plus **k-Median Depot Optimization**.
+  - **Mid-Sized Canopy, Weather & Scout Modes:** Paint sprayable **Mid-Sized Trees**, select **6 Weather Conditions** (`Temp/RH/Wind`), and switch **Fertilizer / Pesticide / Weedicide** Scout maps.
   - **Live Race, Advisor & Real Autopilot Export:** Real-time multi-algorithm race, automated **Planner Advisor**, mid-mission `FAULT / HOLD / RESUME / RTL / HOTSPOT_RUSH` injection, and **QGroundControl `.plan`** / **MAVLink `.waypoints`** export.
 
 ---
@@ -88,7 +88,7 @@ Every solver achieved **100.0% crop coverage**, and **each farm scenario crowned
 | Farm Scenario | Winning Algorithm | Avg Energy | Saved vs Greedy | Turns90 | Revisit% |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **Row-Crop Commercial Farm** (`OPEN_ACREAGE`) | **D&C + Dijkstra** | `1844.3 E` | **`+22.9%`** | `151` *(min)* | `13.2%` |
-| **Structured Orchard** (`STRUCTURED_ORCHARD`) | **Flow + MST + Dock Sched** *(Proposed)* | `1528.3 E` | **`+4.6%`** | `157` *(min)* | `10.8%` *(min)* |
+| **Structured Orchard** (`STRUCTURED_ORCHARD`) | **Flow + MST + Dock Sched** *(Proposed)* | `1573.1 E` | **`+3.3%`** | `159` *(min)* | `9.6%` *(min)* |
 | **Spot-Spray Pest Patches** (`PATCHY_HOTSPOTS`) | **0/1 Knapsack + Held-Karp DP** | `956.1 E` | **`+3.7%`** | `116` *(min)* | `6.5%` *(min)* |
 | **Terraced Hillside Maze** (`TERRACED_MAZE`) | **Backtrack DFS + Wind-A\*** | `2769.7 E` | **`+9.6%`** | `378` *(min)* | `26.0%` *(min)* |
 | **Sloped Contour Row-Crops** (`SLOPED_VRA_TERRAIN`) | **TSP Approx + 2-Opt** | `2996.5 E` | **`+3.3%`** | `252` | `18.5%` |

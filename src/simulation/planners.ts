@@ -288,11 +288,19 @@ export function runCoverageMission(
       coveredCropCells++;
       sprayDispensedUnits += stepStats.demand;
       // Crosswind flight keeps swath clean (8% base drift at 100% wind); head/tailwind increases drift (24%)
+      // Ambient weather humidity/evaporation (driftMult) and tall-canopy release exposure modulate actual drift loss
       const isCrosswind =
         activeWind.windStrength > 0 &&
         (heading & 1) !== (activeWind.windDirection & 1);
-      const driftFrac =
-        activeWind.windStrength * (isCrosswind ? 0.08 : 0.24);
+      const weatherDriftMult = activeWind.driftMult ?? 1.0;
+      const canopyExposureMult = 1 + grid.getCanopyHeightByIndex(idx) * 0.12;
+      const baseWindFrac =
+        activeWind.windStrength > 0
+          ? activeWind.windStrength * (isCrosswind ? 0.08 : 0.24)
+          : weatherDriftMult > 1.0
+          ? 0.04 * (weatherDriftMult - 1.0)
+          : 0;
+      const driftFrac = Math.min(0.45, baseWindFrac * weatherDriftMult * canopyExposureMult);
       driftLossUnits += stepStats.demand * driftFrac;
 
       if (grid.getPriorityByIndex(idx) > 1) {
@@ -311,10 +319,11 @@ export function runCoverageMission(
       uav.targetDock = dockedAt;
     }
     if (dockPadOccupied[uav.targetDock] >= energyConfig.dockPadCapacity) {
+      const hoverCost = energyConfig.hoverEnergy * (activeWind.hoverMult ?? 1.0);
       uav.hoverWaitTicks++;
-      uav.energyConsumed += energyConfig.hoverEnergy;
-      uav.battery = Math.max(0, uav.battery - energyConfig.hoverEnergy);
-      energyBreakdown.hover += energyConfig.hoverEnergy;
+      uav.energyConsumed += hoverCost;
+      uav.battery = Math.max(0, uav.battery - hoverCost);
+      energyBreakdown.hover += hoverCost;
     } else {
       dockPadOccupied[uav.targetDock]++;
       uav.status = 'RECHARGING';
@@ -592,8 +601,8 @@ export function runCoverageMission(
           ? Math.max(0.5, grid.getDosageByIndex(nextIdx))
           : 0;
       const stepEval = computeStepEnergyBreakdown(
-        grid.getElevation(uav.x, uav.y),
-        grid.getElevationByIndex(nextIdx),
+        grid.getFlightElevation(uav.x, uav.y),
+        grid.getFlightElevationByIndex(nextIdx),
         turns,
         nextHeading,
         tankRatio,
@@ -936,7 +945,7 @@ function selectNextCoverageStep(
     // Score uncovered neighbors in sector by: fewer uncovered neighbors (wall-hugging/Warnsdorff),
     // straight-ahead heading continuity, and wind/slope step cost.
     const candidates: { pt: Coordinates; score: number }[] = [];
-    const curElev = grid.getElevation(uav.x, uav.y);
+    const curElev = grid.getFlightElevation(uav.x, uav.y);
 
     for (let nh = 0; nh < 4; nh++) {
       const [dx, dy] = HEADING_DELTAS[nh];
@@ -958,7 +967,7 @@ function selectNextCoverageStep(
           }
         }
         const turns = countTurns90(uav.heading, nh as Heading);
-        const dz = Math.max(0, grid.getElevationByIndex(idx) - curElev);
+        const dz = Math.max(0, grid.getFlightElevationByIndex(idx) - curElev);
         // Strongly preserve straight corridor flow (turns * 2.4) while using Warnsdorff degree
         // to hug walls/alcoves before open spaces
         const score =
@@ -1151,8 +1160,8 @@ function advanceUAV(
 
   const tankRatio = uav.tank / Math.max(1, energyConfig.tankCapacity);
   const breakdown = computeStepEnergyBreakdown(
-    grid.getElevation(uav.x, uav.y),
-    grid.getElevationByIndex(idx),
+    grid.getFlightElevation(uav.x, uav.y),
+    grid.getFlightElevationByIndex(idx),
     turns,
     nextHeading,
     tankRatio,

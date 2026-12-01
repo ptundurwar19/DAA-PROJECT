@@ -8,6 +8,8 @@ import {
   UAVSnapshot,
   UavCommand,
   UavCommandType,
+  WEATHER_PRESETS,
+  WindConfig,
 } from '../simulation/plannerTypes';
 import { PlannerRecommendation } from '../simulation/advisorAndExport';
 import { GcsControllerCard } from './GcsControllerCard';
@@ -38,6 +40,7 @@ interface TelemetryHUDProps {
   currentTurns: number;
   hoverWaitTicks: number;
   energyBreakdown: EnergyBreakdown;
+  windConfig?: WindConfig;
   uavs: UAVSnapshot[];
   activeAlgorithm: PlannerAlgorithm;
   finalMetrics: MissionMetrics | null;
@@ -67,6 +70,7 @@ export const TelemetryHUD: React.FC<TelemetryHUDProps> = ({
   currentTurns,
   hoverWaitTicks,
   energyBreakdown,
+  windConfig,
   uavs,
   activeAlgorithm,
   finalMetrics,
@@ -181,8 +185,14 @@ export const TelemetryHUD: React.FC<TelemetryHUDProps> = ({
             {sprayDispensedUnits.toFixed(1)} L
           </div>
           <div className="text-[10px] font-mono text-slate-500">
-            Eff: {sprayEffPct.toFixed(1)}% • Saved: {chemicalSavedPct.toFixed(0)}%
+            Eff: {sprayEffPct.toFixed(1)}% • Drift: {driftLossUnits.toFixed(1)}L • Saved: {chemicalSavedPct.toFixed(0)}%
           </div>
+          {windConfig && (
+            <div className="text-[10px] font-mono text-sky-300/90 mt-0.5">
+              {WEATHER_PRESETS[windConfig.weatherPreset ?? (windConfig.windStrength === 0 ? 'CLEAR_CALM' : 'MODERATE_BREEZE')].shortLabel}{' '}
+              • {windConfig.tempCelsius ?? 26}°C / {windConfig.humidityPercent ?? 48}%RH
+            </div>
+          )}
         </div>
 
         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3">

@@ -184,12 +184,13 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
     }
   }
 
-  // Heavy orchard fruit-tree canopy in inner blocks (2x demand -> tank refills & dock scheduling active)
+  // Heavy orchard fruit-tree canopy in inner blocks (mid-sized sprayable trees: canopyTier=1, 2x demand)
   for (let y = 6; y < GRID_HEIGHT - 6; y++) {
     for (let x = 6; x < GRID_WIDTH - 6; x++) {
       if (grid.getCell(x, y) === CellType.UNCOV_CROP && !grid.isDockZone(x, y)) {
         const idx = grid.getIndex(x, y);
         grid.setDemandByIndex(idx, 2);
+        grid.setCanopyHeightByIndex(idx, 1);
       }
     }
   }

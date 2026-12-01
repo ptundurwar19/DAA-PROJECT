@@ -185,8 +185,8 @@ export class DockEnergyOracle {
       if (!grid.isTraversable(px, py)) continue;
 
       const pIdx = py * this.width + px;
-      const fromElev = grid.getElevationByIndex(pIdx);
-      const toElev = grid.getElevationByIndex(cIdx);
+      const fromElev = grid.getFlightElevationByIndex(pIdx);
+      const toElev = grid.getFlightElevationByIndex(cIdx);
       for (let ph = 0; ph < 4; ph++) {
         const stepCost = edgeFlightCost(
           fromElev,
@@ -288,7 +288,7 @@ export function findWindTurnPathAStar(
     const cx = cIdx % grid.width;
     const cy = Math.floor(cIdx / grid.width);
     if (priority - heuristic(cx, cy) > currG + 1e-9) continue;
-    const fromElev = grid.getElevationByIndex(cIdx);
+    const fromElev = grid.getFlightElevationByIndex(cIdx);
 
     for (let nh = 0; nh < 4; nh++) {
       const [dx, dy] = HEADING_DELTAS[nh];
@@ -297,7 +297,7 @@ export function findWindTurnPathAStar(
       if (!grid.isTraversable(nx, ny)) continue;
 
       const nIdx = ny * grid.width + nx;
-      const toElev = grid.getElevationByIndex(nIdx);
+      const toElev = grid.getFlightElevationByIndex(nIdx);
       const stepCost = edgeFlightCost(
         fromElev,
         toElev,

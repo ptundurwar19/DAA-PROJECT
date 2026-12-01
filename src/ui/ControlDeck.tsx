@@ -8,6 +8,7 @@ import {
   Heading,
   PlannerAlgorithm,
   SimulationMode,
+  WEATHER_PRESETS,
   WindConfig,
 } from '../simulation/plannerTypes';
 import {
@@ -149,11 +150,14 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
     }
   };
 
-  const windPresets: { label: string; dir: Heading; str: number }[] = [
-    { label: 'Calm', dir: 1, str: 0 },
-    { label: 'Wind E', dir: 1, str: 0.3 },
-    { label: 'Wind N', dir: 0, str: 0.3 },
-    { label: 'Gusty W', dir: 3, str: 0.45 },
+  const weatherList = Object.values(WEATHER_PRESETS);
+  const activeWeatherId =
+    windConfig.weatherPreset ?? (windConfig.windStrength === 0 ? 'CLEAR_CALM' : 'MODERATE_BREEZE');
+  const windDirs: { label: string; dir: Heading }[] = [
+    { label: 'N', dir: 0 },
+    { label: 'E', dir: 1 },
+    { label: 'S', dir: 2 },
+    { label: 'W', dir: 3 },
   ];
 
   const multiDockPresets: { id: Exclude<DockLayoutPreset, 'CUSTOM'>; label: string }[] = [
@@ -235,36 +239,60 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
         </div>
       </div>
 
-      {/* Row 2: Wind + Dynamic Shift + Single-Mode View Toggle or Fleet Size */}
+      {/* Row 2: Weather Conditions + Wind Direction + Dynamic Shift + Fleet Size */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
         <div className="flex items-center gap-1.5 flex-wrap">
-          <div className="flex bg-slate-950 p-0.5 rounded-lg border border-slate-800">
-            {windPresets.map((wp) => {
-              const active =
-                windConfig.windStrength === wp.str &&
-                (wp.str === 0 || windConfig.windDirection === wp.dir);
+          <div className="flex bg-slate-950 p-0.5 rounded-lg border border-slate-800 flex-wrap">
+            {weatherList.map((wp) => {
+              const active = activeWeatherId === wp.id;
               return (
                 <button
-                  key={wp.label}
+                  key={wp.id}
                   type="button"
                   onClick={() =>
                     setWindConfig({
                       ...windConfig,
-                      windDirection: wp.dir,
-                      windStrength: wp.str,
+                      weatherPreset: wp.id,
+                      tempCelsius: wp.tempCelsius,
+                      humidityPercent: wp.humidityPercent,
+                      windStrength: wp.windStrength,
+                      batteryDrainMult: wp.batteryDrainMult,
+                      driftMult: wp.driftMult,
+                      hoverMult: wp.hoverMult,
                     })
                   }
                   className={`px-2 py-1 rounded-md transition-colors ${
                     active
-                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40 font-semibold'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
+                  title={wp.advisory}
                 >
-                  {wp.label}
+                  {wp.shortLabel}
                 </button>
               );
             })}
           </div>
+
+          {windConfig.windStrength > 0 && (
+            <div className="flex items-center bg-slate-950 p-0.5 rounded-lg border border-slate-800">
+              <span className="px-1.5 text-[10px] text-slate-500">Dir:</span>
+              {windDirs.map((d) => (
+                <button
+                  key={d.dir}
+                  type="button"
+                  onClick={() => setWindConfig({ ...windConfig, windDirection: d.dir })}
+                  className={`px-1.5 py-0.5 rounded text-[10px] transition-colors ${
+                    windConfig.windDirection === d.dir
+                      ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+          )}
 
           <button
             type="button"

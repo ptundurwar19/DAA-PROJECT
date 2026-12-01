@@ -190,6 +190,7 @@ export interface FieldStatistics {
   traversableCells: number;
   hotspotCells: number;
   denseCanopyCells: number;
+  midCanopyCells: number;
   lightDoseCells: number;
   totalSprayDemand: number;
   maxElevation: number;

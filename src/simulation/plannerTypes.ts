@@ -129,11 +129,114 @@ export const ALL_ALGORITHMS: PlannerAlgorithm[] = [
   'SA_2OPT_VRA',
 ];
 
+export type WeatherPreset =
+  | 'CLEAR_CALM'
+  | 'MODERATE_BREEZE'
+  | 'GUSTY_CROSSWIND'
+  | 'HUMID_MIST'
+  | 'HOT_ARID'
+  | 'RAIN_SQUALL';
+
+export interface WeatherPresetMeta {
+  id: WeatherPreset;
+  label: string;
+  shortLabel: string;
+  tempCelsius: number;
+  humidityPercent: number;
+  windStrength: number;
+  batteryDrainMult: number;
+  driftMult: number;
+  hoverMult: number;
+  advisory: string;
+}
+
+export const WEATHER_PRESETS: Record<WeatherPreset, WeatherPresetMeta> = {
+  CLEAR_CALM: {
+    id: 'CLEAR_CALM',
+    label: 'Clear & Calm (22°C)',
+    shortLabel: 'Clear',
+    tempCelsius: 22,
+    humidityPercent: 52,
+    windStrength: 0,
+    batteryDrainMult: 1.0,
+    driftMult: 1.0,
+    hoverMult: 1.0,
+    advisory: 'Optimal zero-drift spray window',
+  },
+  MODERATE_BREEZE: {
+    id: 'MODERATE_BREEZE',
+    label: 'Dry Breeze (26°C)',
+    shortLabel: 'Breeze',
+    tempCelsius: 26,
+    humidityPercent: 48,
+    windStrength: 0.3,
+    batteryDrainMult: 1.0,
+    driftMult: 1.0,
+    hoverMult: 1.0,
+    advisory: 'Standard crosswind spray operations',
+  },
+  HUMID_MIST: {
+    id: 'HUMID_MIST',
+    label: 'Humid Dew / Mist (18°C)',
+    shortLabel: 'Humid Mist',
+    tempCelsius: 18,
+    humidityPercent: 84,
+    windStrength: 0.15,
+    batteryDrainMult: 1.08,
+    driftMult: 0.65,
+    hoverMult: 1.05,
+    advisory: 'Low droplet drift; +8% humid air drag',
+  },
+  HOT_ARID: {
+    id: 'HOT_ARID',
+    label: 'Hot Thermal (38°C)',
+    shortLabel: 'Hot 38°C',
+    tempCelsius: 38,
+    humidityPercent: 22,
+    windStrength: 0.25,
+    batteryDrainMult: 1.18,
+    driftMult: 1.45,
+    hoverMult: 1.15,
+    advisory: 'Thermal air density drop (+18% drain) & high evaporation',
+  },
+  GUSTY_CROSSWIND: {
+    id: 'GUSTY_CROSSWIND',
+    label: 'Gusty Wind (29°C)',
+    shortLabel: 'Gusty',
+    tempCelsius: 29,
+    humidityPercent: 40,
+    windStrength: 0.45,
+    batteryDrainMult: 1.06,
+    driftMult: 1.35,
+    hoverMult: 1.22,
+    advisory: 'High crosswind shear & drift; fly crosswind passes',
+  },
+  RAIN_SQUALL: {
+    id: 'RAIN_SQUALL',
+    label: 'Monsoon Gusts (24°C)',
+    shortLabel: 'Storm',
+    tempCelsius: 24,
+    humidityPercent: 92,
+    windStrength: 0.48,
+    batteryDrainMult: 1.2,
+    driftMult: 1.55,
+    hoverMult: 1.3,
+    advisory: 'Marginal spray weather: heavy turbulence & wash-off risk',
+  },
+};
+
 export interface WindConfig {
   /** Direction wind blows TOWARD (0=N, 1=E, 2=S, 3=W) */
   windDirection: Heading;
   /** 0.0 = calm, 0.30 = moderate wind drift asymmetry */
   windStrength: number;
+  /** Current weather condition preset & aerodynamic/thermal factors */
+  weatherPreset?: WeatherPreset;
+  tempCelsius?: number;
+  humidityPercent?: number;
+  batteryDrainMult?: number;
+  driftMult?: number;
+  hoverMult?: number;
   /** Optional dynamic wind shift at tick 80 */
   shiftAtTick?: number;
   shiftedDirection?: Heading;
@@ -143,15 +246,22 @@ export interface WindConfig {
 export const DEFAULT_WIND_CONFIG: WindConfig = {
   windDirection: 1, // East
   windStrength: 0.3,
+  weatherPreset: 'MODERATE_BREEZE',
+  tempCelsius: 26,
+  humidityPercent: 48,
+  batteryDrainMult: 1.0,
+  driftMult: 1.0,
+  hoverMult: 1.0,
 };
 
 export function windMoveMultiplier(moveHeading: Heading, wind: WindConfig): number {
-  if (wind.windStrength <= 0) return 1.0;
+  const weatherDrag = wind.batteryDrainMult ?? 1.0;
+  if (wind.windStrength <= 0) return weatherDrag;
   let diff = Math.abs(moveHeading - wind.windDirection);
   if (diff === 3) diff = 1;
-  if (diff === 0) return Math.max(0.5, 1.0 - 0.65 * wind.windStrength); // Tailwind
-  if (diff === 2) return 1.0 + 1.25 * wind.windStrength; // Headwind
-  return 1.0 + 0.1 * wind.windStrength; // Crosswind
+  if (diff === 0) return Math.max(0.5, 1.0 - 0.65 * wind.windStrength) * weatherDrag; // Tailwind
+  if (diff === 2) return (1.0 + 1.25 * wind.windStrength) * weatherDrag; // Headwind
+  return (1.0 + 0.1 * wind.windStrength) * weatherDrag; // Crosswind
 }
 
 export interface EnergyConfig {

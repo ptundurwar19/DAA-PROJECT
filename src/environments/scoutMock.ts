@@ -135,20 +135,25 @@ export function generateMockScoutMap(
           nitrogenDeficit = noise > 0.65 ? 0 : 1;
         }
       } else {
-        // MIXED_ORCHARD_SCAN: tall mature trees, already-sprayed block, pests, weeds, & N stress
+        // MIXED_ORCHARD_SCAN: tall mature windbreaks, mid-sized sprayable trees, pests, weeds, & N stress
         if (x >= 26 && x <= 34 && y >= 5 && y <= 13) {
           alreadySprayed = true;
           ndvi = 0.82;
           nitrogenDeficit = 0;
+          canopyHeight = 2.1;
         } else if (dA < 4.2) {
           pestSeverity = 3;
           nitrogenDeficit = 2;
           ndvi = 0.32;
+          canopyHeight = 2.0;
         } else if (dB < 5.0) {
           weedDensity = 2;
           isCropPlant = false;
         } else if (noise > 0.92 && !baseGrid.isDockZone(x, y)) {
-          canopyHeight = 3.6; // Tall mature tree obstacle
+          canopyHeight = 3.6; // Tall mature tree obstacle (>= 3.2m)
+        } else if (noise > 0.65 && !isFallow) {
+          canopyHeight = 1.9 + noise * 0.7; // Mid-sized sprayable fruit tree (1.9..2.6m)
+          nitrogenDeficit = 1;
         } else {
           nitrogenDeficit = noise > 0.6 ? 0 : 1;
         }
@@ -233,6 +238,8 @@ export function compileScoutMapToFieldGrid(
         continue;
       }
 
+      const canopyTier = s.canopyHeight >= 2.3 ? 2 : s.canopyHeight >= 1.45 ? 1 : 0;
+
       if (chemicalMode === 'FERTILIZER') {
         if (!s.isCropPlant) {
           out.setCell(x, y, CellType.FALLOW);
@@ -244,16 +251,19 @@ export function compileScoutMapToFieldGrid(
         }
         out.setCell(x, y, CellType.UNCOV_CROP);
         out.setPreTreatedMaskByIndex(idx, false);
-        let dose = 1.0;
-        let prio = 1;
+        out.setCanopyHeightByIndex(idx, canopyTier);
+        let dose = canopyTier >= 2 ? 2.0 : canopyTier === 1 ? 1.5 : 1.0;
+        let prio = canopyTier >= 1 ? 2 : 1;
         if (s.nitrogenDeficit >= 2) {
-          dose = s.pestSeverity >= 2 ? 3.0 : 2.0;
+          dose = s.pestSeverity >= 2 ? 3.0 : Math.max(dose, 2.0);
           prio = s.pestSeverity >= 2 ? 3 : 2;
           heavyDoseCells++;
-        } else if (s.nitrogenDeficit === 0) {
+        } else if (s.nitrogenDeficit === 0 && canopyTier === 0) {
           dose = 0.5; // Healthy vigor -> needs less fertilizer
           prio = 1;
           lightDoseCells++;
+        } else if (dose >= 1.8) {
+          heavyDoseCells++;
         } else {
           standardDoseCells++;
         }
@@ -273,8 +283,10 @@ export function compileScoutMapToFieldGrid(
         }
         out.setCell(x, y, CellType.UNCOV_CROP);
         out.setPreTreatedMaskByIndex(idx, false);
-        const dose = s.pestSeverity >= 3 ? 3.0 : s.pestSeverity === 2 ? 2.0 : 1.0;
-        const prio = s.pestSeverity >= 3 ? 3 : s.pestSeverity === 2 ? 2 : 1;
+        out.setCanopyHeightByIndex(idx, canopyTier);
+        const baseDose = s.pestSeverity >= 3 ? 3.0 : s.pestSeverity === 2 ? 2.0 : 1.0;
+        const dose = canopyTier >= 1 ? Math.max(baseDose, 1.5 + canopyTier * 0.5) : baseDose;
+        const prio = s.pestSeverity >= 3 ? 3 : s.pestSeverity === 2 || canopyTier >= 1 ? 2 : 1;
         if (dose >= 2.0) heavyDoseCells++;
         else standardDoseCells++;
         out.setDosageByIndex(idx, dose);
@@ -282,8 +294,8 @@ export function compileScoutMapToFieldGrid(
         targetSprayCells++;
         totalChemicalLiters += dose;
       } else {
-        // WEEDICIDE: Spray weeds; crop plants become protected obstacles!
-        if (s.isCropPlant && s.weedDensity === 0) {
+        // WEEDICIDE: Spray ground weeds; both short crop plants and mid-sized trees become protected overfly/obstacles!
+        if (s.isCropPlant && (s.weedDensity === 0 || canopyTier >= 1)) {
           markProtectedOrSprayed();
           continue;
         }
@@ -293,6 +305,7 @@ export function compileScoutMapToFieldGrid(
         }
         out.setCell(x, y, CellType.UNCOV_CROP);
         out.setPreTreatedMaskByIndex(idx, false);
+        out.setCanopyHeightByIndex(idx, 0);
         const dose = s.weedDensity >= 2 ? 2.0 : 1.0;
         const prio = s.weedDensity >= 2 ? 3 : 2;
         if (dose >= 2.0) heavyDoseCells++;

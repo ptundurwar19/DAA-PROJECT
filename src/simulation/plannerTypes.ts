@@ -65,14 +65,14 @@ export const ALGORITHM_CATALOG: Record<PlannerAlgorithm, AlgorithmMetadata> = {
   },
   BOUSTROPHEDON_SWEEP: {
     id: 'BOUSTROPHEDON_SWEEP',
-    name: 'Adaptive Boustrophedon Lawnmower + Dijkstra Bypass',
-    shortName: 'Lawnmower',
-    syllabusTag: 'Unit I & IV (Sweeping)',
+    name: 'Choset Boustrophedon Cellular Decomposition (BCD)',
+    shortName: 'Choset BCD',
+    syllabusTag: 'Unit II (Divide & Conquer)',
     timeComplexity: 'O(V log V)',
     bestForTopology: 'OPEN_ACREAGE',
     bestForLabel: 'Open Flat Acreage',
     description:
-      'Replaces naive fixed-vertical sweep: selects crosswind/long-axis boustrophedon strips with minimal 180° turns and Dijkstra obstacle bypass.',
+      'Choset (2000) sweep-line critical-point decomposition splits non-convex obstacle regions into monotone convex sub-cells and chains crosswind back-and-forth passes.',
   },
   ASTAR_BACKTRACK: {
     id: 'ASTAR_BACKTRACK',
@@ -98,14 +98,14 @@ export const ALGORITHM_CATALOG: Record<PlannerAlgorithm, AlgorithmMetadata> = {
   },
   PROPOSED_FLOW_STC_V3: {
     id: 'PROPOSED_FLOW_STC_V3',
-    name: 'Edmonds-Karp Flow-Balanced Wind-STC + Contention Guard',
-    shortName: 'Flow-STC v3',
-    syllabusTag: 'Units I–VI (Multi-UAV)',
+    name: 'DARP + MST-STC + Edmonds-Karp Flow & Dock Scheduler',
+    shortName: 'DARP+STC v3',
+    syllabusTag: 'Units IV–V (MST + Flow)',
     timeComplexity: 'O(V·E² + V log V)',
     bestForTopology: 'STRUCTURED_ORCHARD',
     bestForLabel: 'Structured Tree Orchard',
     description:
-      'Edmonds-Karp flow-balanced sector partitioning, crosswind outward-inward strips, O(1) Reverse-Dijkstra oracle, dock queue routing, and fault recovery.',
+      'Kapoutsis DARP connected workload balancing, Gabriely-Rimon MST Spanning Tree Coverage, Edmonds-Karp Min-Cut bottlenecks, and Unit IV conflict-free dock pad scheduling.',
   },
   SA_2OPT_VRA: {
     id: 'SA_2OPT_VRA',

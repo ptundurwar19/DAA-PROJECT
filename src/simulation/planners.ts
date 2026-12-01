@@ -24,6 +24,7 @@ import {
   assignFlowBalancedSectors,
   assignVoronoiSectors,
   computeDockMinCutEdmondsKarp,
+  computeDockPadWaitTicks,
 } from './maxFlow';
 import { buildHeldKarpClusterTour } from './dpSortie';
 import {
@@ -427,15 +428,16 @@ export function runCoverageMission(
       }
     }
 
-    // Track dock pad occupancy (including UAVs already RETURNING to a dock)
-    const dockLoad = [0, 0, 0, 0];
+    // Track dock pad occupancy & conflict-free scheduled recharge intervals (Unit IV)
+    const dockIntervals: [number, number][][] = [[], [], [], []];
     const dockPadOccupied = [0, 0, 0, 0];
     for (const u of uavs) {
       if (u.status === 'RECHARGING') {
         dockPadOccupied[u.targetDock]++;
-        dockLoad[u.targetDock]++;
+        dockIntervals[u.targetDock].push([tick, tick + Math.max(1, u.rechargeTicksLeft)]);
       } else if (u.status === 'RETURNING') {
-        dockLoad[u.targetDock]++;
+        const eta = tick + u.plannedPath.length;
+        dockIntervals[u.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
       }
     }
 
@@ -476,9 +478,11 @@ export function runCoverageMission(
             tryEnterDockRecharge(uav, dockPadOccupied);
             continue;
           }
-          const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockLoad);
+          const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockIntervals, tick);
           if (rp.length > 1) {
             uav.plannedPath = rp.slice(1);
+            const eta = tick + uav.plannedPath.length;
+            dockIntervals[uav.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
           } else {
             uav.status = 'COMPLETED';
             if (!grid.isDockZone(uav.x, uav.y)) {
@@ -529,11 +533,12 @@ export function runCoverageMission(
           tryEnterDockRecharge(uav, dockPadOccupied);
           continue;
         }
-        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockLoad);
+        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockIntervals, tick);
         if (rp.length > 1) {
           uav.status = 'RETURNING';
-          dockLoad[uav.targetDock]++;
           uav.plannedPath = rp.slice(1);
+          const eta = tick + uav.plannedPath.length;
+          dockIntervals[uav.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
           const firstStep = uav.plannedPath.shift()!;
           const firstIdx = grid.getIndex(firstStep.x, firstStep.y);
           if (!grid.isDockZone(firstStep.x, firstStep.y) && reservedNextCell.has(firstIdx)) {
@@ -623,11 +628,12 @@ export function runCoverageMission(
         }
         uav.dfsStack.length = prevDfsLen;
 
-        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockLoad);
+        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockIntervals, tick);
         if (rp.length > 1) {
           uav.status = 'RETURNING';
-          dockLoad[uav.targetDock]++;
           uav.plannedPath = rp.slice(1);
+          const eta = tick + uav.plannedPath.length;
+          dockIntervals[uav.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
           if (!grid.isDockZone(uav.x, uav.y)) {
             reservedNextCell.add(grid.getIndex(uav.x, uav.y));
           }
@@ -787,7 +793,8 @@ function computeReturnPath(
   algorithm: PlannerAlgorithm,
   energyConfig: EnergyConfig,
   windConfig: WindConfig,
-  dockLoad: readonly number[]
+  dockIntervals: readonly (readonly [number, number][])[],
+  currentTick: number
 ): Coordinates[] {
   if (algorithm === 'GREEDY_BASELINE') {
     const hubs = grid.getDockHubs();
@@ -797,19 +804,51 @@ function computeReturnPath(
     return findShortestPathBFS(grid, { x: uav.x, y: uav.y }, home) ?? [];
   }
 
-  const queuePenalty =
-    algorithm === 'PROPOSED_FLOW_STC_V3'
-      ? dockLoad.map((load) => load * energyConfig.rechargeTicks * energyConfig.hoverEnergy * 2.5)
-      : undefined;
-
   const tankRatio = uav.tank / Math.max(1, energyConfig.tankCapacity);
+  if (algorithm === 'PROPOSED_FLOW_STC_V3') {
+    const hubs = grid.getDockHubs();
+    let bestPath: Coordinates[] = [];
+    let bestDock = uav.targetDock;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (let d = 0; d < hubs.length; d++) {
+      const res = findWindTurnPathAStar(
+        grid,
+        { x: uav.x, y: uav.y },
+        uav.heading,
+        hubs[d].centerCoordinates,
+        energyConfig,
+        windConfig,
+        tankRatio
+      );
+      if (!res) continue;
+      const eta = currentTick + res.steps;
+      const waitTicks = computeDockPadWaitTicks(
+        dockIntervals,
+        d,
+        eta,
+        energyConfig.dockPadCapacity
+      );
+      const score = res.energyCost + waitTicks * energyConfig.hoverEnergy * 2.0;
+      if (score < bestScore) {
+        bestScore = score;
+        bestPath = res.path;
+        bestDock = d;
+      }
+    }
+    if (bestPath.length > 0) {
+      uav.targetDock = bestDock;
+      return bestPath;
+    }
+    return [];
+  }
+
   const best = findBestDockPathAStar(
     grid,
     { x: uav.x, y: uav.y },
     uav.heading,
     energyConfig,
     windConfig,
-    queuePenalty,
+    undefined,
     tankRatio
   );
   if (best) {

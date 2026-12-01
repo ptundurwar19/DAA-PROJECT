@@ -391,81 +391,144 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
         />
       )}
 
-      {/* Subtab 4: DAA Paradigms & Precision-Ag Research Gaps */}
+      {/* Subtab 4: DAA Paradigms, CS3212 ILP Theory & Literature Citations */}
       {subTab === 'RESEARCH' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
-            <h3 className="text-xs font-mono font-bold text-cyan-300 flex items-center gap-2">
-              <BookOpen className="w-4 h-4" />
-              <span>Finalized 6 DAA Algorithms (Complexity &amp; Niche)</span>
-            </h3>
-            <div className="text-[11px] text-slate-400 bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
-              <strong className="text-amber-300">Algorithm Curation Note:</strong> Naive fixed-vertical{' '}
-              <code>DIJKSTRA_SWEEP</code> was removed (dominated on all topologies) and replaced with{' '}
-              <strong>Adaptive Boustrophedon Lawnmower</strong>; we also added{' '}
-              <strong>Simulated Annealing 2-Opt VRA</strong> for sloped/variable-rate terrain and upgraded{' '}
-              <strong>DP Knapsack+Held-Karp</strong> to true obstacle-aware patch clustering.
+        <div className="flex flex-col gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
+              <h3 className="text-xs font-mono font-bold text-cyan-300 flex items-center gap-2">
+                <BookOpen className="w-4 h-4" />
+                <span>CS3212 Units I–VI Algorithm Portfolio</span>
+              </h3>
+              <div className="text-[11px] text-slate-400 bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
+                <strong className="text-amber-300">Literature-Grounded Design:</strong> Combines{' '}
+                <strong>Choset BCD</strong> (Unit II Divide &amp; Conquer),{' '}
+                <strong>0/1 Knapsack + Held-Karp Bitmask TSP DP</strong> (Unit III),{' '}
+                <strong>Gabriely &amp; Rimon MST-STC + Conflict-Free Dock Scheduling</strong> (Unit IV),{' '}
+                <strong>DARP + Edmonds-Karp Min-Cut</strong> (Unit V), and{' '}
+                <strong>2-Opt Simulated Annealing + ILP</strong> (Unit VI).
+              </div>
+              <div className="space-y-2 text-[11px]">
+                {ALL_ALGORITHMS.map((id) => {
+                  const m = ALGORITHM_CATALOG[id];
+                  return (
+                    <div key={id} className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-mono">
+                        <span className="font-bold text-slate-100">{m.shortName}</span>
+                        <span className="text-cyan-300 text-[10px]">{m.timeComplexity}</span>
+                      </div>
+                      <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
+                        {m.syllabusTag} • Wins: {m.bestForLabel}
+                      </div>
+                      <p className="text-slate-400 mt-1">{m.description}</p>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-            <div className="space-y-2 text-[11px]">
-              {ALL_ALGORITHMS.map((id) => {
-                const m = ALGORITHM_CATALOG[id];
-                return (
-                  <div key={id} className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-1 font-mono">
-                      <span className="font-bold text-slate-100">{m.shortName}</span>
-                      <span className="text-cyan-300 text-[10px]">{m.timeComplexity}</span>
-                    </div>
-                    <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
-                      {m.syllabusTag} • Wins: {m.bestForLabel}
-                    </div>
-                    <p className="text-slate-400 mt-1">{m.description}</p>
+
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
+              <h3 className="text-xs font-mono font-bold text-emerald-300 flex items-center gap-2">
+                <FlaskConical className="w-4 h-4" />
+                <span>Foundational Papers &amp; Precision-Ag Gaps</span>
+              </h3>
+              <div className="space-y-2.5 text-[11px] text-slate-300">
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+                  <div className="font-mono font-bold text-cyan-300 mb-1.5">
+                    Key Academic References
                   </div>
-                );
-              })}
+                  <ul className="space-y-1.5 text-slate-400">
+                    <li>
+                      <strong className="text-slate-200">Choset (2000):</strong>{' '}
+                      <em>Coverage of Known Spaces: The Boustrophedon Cellular Decomposition</em> — critical-point obstacle slicing into monotone sub-cells.
+                    </li>
+                    <li>
+                      <strong className="text-slate-200">Gabriely &amp; Rimon (2002) / Hazon &amp; Kaminka (2008):</strong>{' '}
+                      <em>Spanning Tree Coverage (STC / MSTC)</em> — O(V) non-backtracking perimeter walk around MST with fault robustness.
+                    </li>
+                    <li>
+                      <strong className="text-slate-200">Kapoutsis, Chatzichristofis &amp; Kosmatopoulos (2017):</strong>{' '}
+                      <em>DARP: Divide Areas Algorithm for Optimal Multi-Robot CPP</em> — iterative distance-weight partitioning for equal connected territories.
+                    </li>
+                    <li>
+                      <strong className="text-slate-200">Di Franco &amp; Buttazzo (2016):</strong>{' '}
+                      <em>Coverage Path Planning for UAVs with Energy &amp; Resolution Constraints</em> — turn/acceleration energy model &amp; online RTL safety check.
+                    </li>
+                    <li>
+                      <strong className="text-slate-200">Golden &amp; Wong (1981) / EVRP-TSPWR:</strong>{' '}
+                      <em>Capacitated Arc Routing &amp; Refueling</em> — finite chemical tank Q, payload mass drain, and depot refill scheduling.
+                    </li>
+                  </ul>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+                  <div className="font-mono font-bold text-amber-300 mb-1">
+                    Open Problems &amp; QGC Limitations Addressed Here
+                  </div>
+                  <ul className="list-disc list-inside space-y-1 text-slate-400">
+                    <li>
+                      <strong>Multi-UAV Swarm Partitioning:</strong> Automated connected workload partitioning via <strong>DARP + Edmonds-Karp Min-Cut</strong>.
+                    </li>
+                    <li>
+                      <strong>Coupled Payload Mass + Wind + Slope:</strong> Liquid tank depletion weight, anisotropic wind drift, and uphill climb energy.
+                    </li>
+                    <li>
+                      <strong>Variable-Rate (VRA) + Tank-Constrained Sorties:</strong> <strong>0/1 Knapsack DP + MAV_CMD_DO_SET_SERVO</strong> PWM export.
+                    </li>
+                    <li>
+                      <strong>Conflict-Free Dock Scheduling &amp; Faults:</strong> Unit IV interval scheduling minimizes hover wait; faults trigger zero-restart replanning.
+                    </li>
+                  </ul>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
-            <h3 className="text-xs font-mono font-bold text-emerald-300 flex items-center gap-2">
-              <FlaskConical className="w-4 h-4" />
-              <span>Precision-Ag Literature: Solved vs Open Problems</span>
-            </h3>
-            <div className="space-y-2.5 text-[11px] text-slate-300">
-              <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
-                <div className="font-mono font-bold text-slate-100 mb-1">
-                  What Already Exists &amp; Is Solved
+          {/* Unit VI: Formal ILP Model & NP-Hardness Reduction */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-2 text-[11px]">
+              <h3 className="text-xs font-mono font-bold text-violet-300">
+                Unit VI: Integer Linear Programming (ILP) Formulation
+              </h3>
+              <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 font-mono text-[10px] text-slate-300 space-y-1.5 leading-relaxed">
+                <div>
+                  <span className="text-cyan-300 font-bold">Variables:</span>{' '}
+                  <code>x[u,i,j,t] ∈ &#123;0,1&#125;</code> (flight),{' '}
+                  <code>s[u,i,t] ∈ &#123;0,1&#125;</code> (spray),{' '}
+                  <code>r[u,d,t] ∈ &#123;0,1&#125;</code> (dock refill),{' '}
+                  <code>B[u,t], Q[u,t] ≥ 0</code> (battery &amp; tank)
                 </div>
-                <ul className="list-disc list-inside space-y-1 text-slate-400">
-                  <li>
-                    <strong>Commercial Closed Ecosystems (DJI Agras T40/T50, XAG):</strong> Single-app multi-drone grid flight, radar terrain following, and prescription raster import.
-                  </li>
-                  <li>
-                    <strong>Open-Source GCS (QGroundControl, Mission Planner + PX4/ArduPilot):</strong> Reliable MAVLink waypoint navigation &amp; convex polygon survey grids.
-                  </li>
-                  <li>
-                    <strong>Classical Geometry:</strong> Boustrophedon sweep for flat convex polygons is solved in linear time.
-                  </li>
+                <div>
+                  <span className="text-emerald-300 font-bold">Objective:</span>{' '}
+                  <code>min Σ_u,t (E_flight(i,j,Q[u,t],W) + E_turn·Δθ + E_spray·d_i·s[u,i,t] + E_hover·w[u,t]) + λ·T_makespan</code>
+                </div>
+                <div>
+                  <span className="text-amber-300 font-bold">Constraints:</span>
+                </div>
+                <ul className="list-disc list-inside space-y-0.5 text-slate-400">
+                  <li><code>Σ_u,t s[u,i,t] = 1</code> for all crop cells <code>i ∈ C_crop</code> (100% coverage)</li>
+                  <li><code>x[u,i,j,t] = 0</code> if <code>i</code> or <code>j ∈ C_obs</code> (NFZ / Tree / Pylon / Strict Protected)</li>
+                  <li><code>Q[u,t+1] = Q[u,t] - d_j·s[u,j,t+1]</code> (or <code>Q_max</code> when <code>r[u,d,t]=1</code>)</li>
+                  <li><code>B[u,t+1] ≤ B[u,t] - E_step(t)</code>, <code>B[u,t] ≥ E_return(pos, Q[u,t])</code> (Di Franco RTL)</li>
+                  <li><code>Σ_u r[u,d,t] ≤ C_pad</code> ∀ dock <code>d</code>, tick <code>t</code> (Conflict-Free Dock Pad Capacity)</li>
                 </ul>
               </div>
+            </div>
 
-              <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
-                <div className="font-mono font-bold text-amber-300 mb-1">
-                  Open Problems &amp; QGC Limitations Addressed Here
-                </div>
-                <ul className="list-disc list-inside space-y-1 text-slate-400">
-                  <li>
-                    <strong>Multi-UAV Swarm Partitioning:</strong> Standard QGC lacks automated collision-free polygon partitioning; we solve this with <strong>Edmonds-Karp Flow Balancing &amp; Min-Cut</strong>.
-                  </li>
-                  <li>
-                    <strong>Coupled Payload Mass + Wind + Terrain Slope:</strong> Standard grid planners assume rigid constant-weight cost; we model liquid tank depletion weight, anisotropic wind drift, and uphill climb energy.
-                  </li>
-                  <li>
-                    <strong>Variable-Rate (VRA) + Tank-Constrained Sorties:</strong> QGC lacks native tank-empty RTL planning &amp; hotspot prioritization; we integrate <strong>0/1 Knapsack DP + MAV_CMD_DO_SET_SERVO</strong> PWM export.
-                  </li>
-                  <li>
-                    <strong>Dock Contention &amp; Mid-Flight Re-Tasking:</strong> Dynamic UAV fault, live NFZ drops, and wind-shift triggers zero-restart re-partitioning.
-                  </li>
-                </ul>
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-2 text-[11px]">
+              <h3 className="text-xs font-mono font-bold text-rose-300">
+                Unit VI: NP-Hardness Reduction (HC / TSP &le;_P E-CPP)
+              </h3>
+              <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 text-slate-300 space-y-2 leading-relaxed">
+                <p>
+                  <strong>Theorem:</strong> Decision version of Energy- &amp; Tank-Constrained Multi-UAV Coverage Path Planning (<strong>E-CPP</strong>) is <strong>NP-complete</strong>.
+                </p>
+                <p className="text-slate-400">
+                  <strong>1. Membership in NP:</strong> Given candidate trajectories for <code>K</code> UAVs of bounded horizon <code>T</code>, simulating energy, tank depletion, obstacle avoidance, and coverage takes polynomial <code>O(K·T)</code> time.
+                </p>
+                <p className="text-slate-400">
+                  <strong>2. Reduction from Grid Hamiltonian Cycle (HC &le;_P E-CPP):</strong> Given any planar grid graph <code>G=(V,E)</code> with <code>|V|=n</code> crop cells and obstacles at non-vertices, set <code>K=1</code>, <code>B_max = Q_max = ∞</code>, zero wind/slope, and unit demand. A tour of total energy <code>n · E_move</code> (zero revisits) exists if and only if <code>G</code> has a Hamiltonian Cycle. Adding finite tank <code>Q_max</code> and hotspot priorities further reduces from <strong>0/1 Knapsack</strong> and <strong>Capacitated VRP</strong>.
+                </p>
               </div>
             </div>
           </div>

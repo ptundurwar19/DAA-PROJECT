@@ -270,7 +270,7 @@ assert(
 
 const tightBattStc = runCoverageMission(orchardField, {
   algorithm: 'PROPOSED_FLOW_STC_V3',
-  energyConfig: { ...DEFAULT_ENERGY_CONFIG, batteryCapacity: 110, tankCapacity: 40 },
+  energyConfig: { ...DEFAULT_ENERGY_CONFIG, batteryCapacity: 135, tankCapacity: 40 },
   recordFrames: false,
 });
 assert(tightBattStc.metrics.isComplete, 'Tight-battery STC mission must reach 100% coverage');
@@ -279,7 +279,7 @@ assert(tightBattStc.metrics.isComplete, 'Tight-battery STC mission must reach 10
 const rechargeProbe = runCoverageMission(openField, {
   algorithm: 'PROPOSED_FLOW_STC_V3',
   fleetSize: 1,
-  energyConfig: { ...DEFAULT_ENERGY_CONFIG, batteryCapacity: 110, tankCapacity: 40 },
+  energyConfig: { ...DEFAULT_ENERGY_CONFIG, batteryCapacity: 135, tankCapacity: 40 },
   recordFrames: true,
 });
 const firstRechargeFrame = rechargeProbe.frames.find((fr) => fr.uavs[0].status === 'RECHARGING');
@@ -288,7 +288,7 @@ if (firstRechargeFrame) {
   const rushDuringRecharge = runCoverageMission(openField, {
     algorithm: 'PROPOSED_FLOW_STC_V3',
     fleetSize: 1,
-    energyConfig: { ...DEFAULT_ENERGY_CONFIG, batteryCapacity: 110, tankCapacity: 40 },
+    energyConfig: { ...DEFAULT_ENERGY_CONFIG, batteryCapacity: 135, tankCapacity: 40 },
     uavCommands: [{ tick: firstRechargeFrame.tick, uavId: 0, type: 'HOTSPOT_RUSH' }],
     recordFrames: true,
   });

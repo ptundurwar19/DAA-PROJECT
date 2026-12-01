@@ -84,12 +84,12 @@ function extractCropClusters(
     }
   }
 
-  // Order each patch internally using minimum-turn axis (longest span = fewest turns)
+  // Order each patch internally using obstacle-aware Choset monotone sweeps
+  // (prevents bounding-box sweeps from crossing internal tree/terrace walls)
   const clusters: CropCluster[] = [];
 
   const orderPatchCells = (pts: Coordinates[]): Coordinates[] => {
     const inPatch = new Set(pts.map((p) => p.y * W + p.x));
-    const ordered: Coordinates[] = [];
     let minX = W, maxX = 0, minY = H, maxY = 0;
     for (const p of pts) {
       if (p.x < minX) minX = p.x;
@@ -97,28 +97,125 @@ function extractCropClusters(
       if (p.y < minY) minY = p.y;
       if (p.y > maxY) maxY = p.y;
     }
+
+    const buildMonotoneSlices = (vertical: boolean): Coordinates[][] => {
+      interface Sl { pos: number; a: number; b: number }
+      interface Cell { slices: Sl[]; lastA: number; lastB: number }
+      const done: Cell[] = [];
+      let active: Cell[] = [];
+      const oMin = vertical ? minX : minY;
+      const oMax = vertical ? maxX : maxY;
+      const iMin = vertical ? minY : minX;
+      const iMax = vertical ? maxY : maxX;
+
+      for (let outer = oMin; outer <= oMax; outer++) {
+        const ivs: Sl[] = [];
+        let inner = iMin;
+        while (inner <= iMax) {
+          const x = vertical ? outer : inner;
+          const y = vertical ? inner : outer;
+          if (inPatch.has(y * W + x)) {
+            const a = inner;
+            while (inner <= iMax) {
+              const cx = vertical ? outer : inner;
+              const cy = vertical ? inner : outer;
+              if (inPatch.has(cy * W + cx)) inner++;
+              else break;
+            }
+            ivs.push({ pos: outer, a, b: inner - 1 });
+          } else {
+            inner++;
+          }
+        }
+        if (active.length === 0) {
+          active = ivs.map((iv) => ({ slices: [iv], lastA: iv.a, lastB: iv.b }));
+          continue;
+        }
+        const cOv: number[][] = active.map(() => []);
+        const iOv: number[][] = ivs.map(() => []);
+        for (let ci = 0; ci < active.length; ci++) {
+          for (let ii = 0; ii < ivs.length; ii++) {
+            if (Math.max(active[ci].lastA, ivs[ii].a) <= Math.min(active[ci].lastB, ivs[ii].b)) {
+              cOv[ci].push(ii);
+              iOv[ii].push(ci);
+            }
+          }
+        }
+        const nextAct: Cell[] = [];
+        const usedI = new Uint8Array(ivs.length);
+        for (let ci = 0; ci < active.length; ci++) {
+          if (cOv[ci].length === 1 && iOv[cOv[ci][0]].length === 1) {
+            const iv = ivs[cOv[ci][0]];
+            active[ci].slices.push(iv);
+            active[ci].lastA = iv.a;
+            active[ci].lastB = iv.b;
+            nextAct.push(active[ci]);
+            usedI[cOv[ci][0]] = 1;
+          } else {
+            done.push(active[ci]);
+          }
+        }
+        for (let ii = 0; ii < ivs.length; ii++) {
+          if (!usedI[ii]) nextAct.push({ slices: [ivs[ii]], lastA: ivs[ii].a, lastB: ivs[ii].b });
+        }
+        active = nextAct;
+      }
+      for (const c of active) done.push(c);
+      return done.map((c) => {
+        const res: Coordinates[] = [];
+        for (let s = 0; s < c.slices.length; s++) {
+          const sl = c.slices[s];
+          const rev = (s & 1) === 1;
+          for (let k = sl.a; k <= sl.b; k++) {
+            const inn = rev ? sl.b - (k - sl.a) : k;
+            res.push(vertical ? { x: sl.pos, y: inn } : { x: inn, y: sl.pos });
+          }
+        }
+        return res;
+      });
+    };
+
     const spanX = maxX - minX;
     const spanY = maxY - minY;
-    // Fewer passes => fewer 180-degree turns; tie-break by crosswind
     const crossVert = windConfig.windDirection === 1 || windConfig.windDirection === 3;
-    const useVertical = spanX < spanY ? true : spanY < spanX ? false : crossVert;
+    const vCells = buildMonotoneSlices(true);
+    const hCells = buildMonotoneSlices(false);
+    const chosen =
+      vCells.length < hCells.length
+        ? vCells
+        : hCells.length < vCells.length
+        ? hCells
+        : spanX < spanY
+        ? vCells
+        : spanY < spanX
+        ? hCells
+        : crossVert
+        ? vCells
+        : hCells;
 
-    if (useVertical) {
-      for (let x = minX; x <= maxX; x++) {
-        const rev = ((x - minX) & 1) === 1;
-        for (let dy = 0; dy <= maxY - minY; dy++) {
-          const y = rev ? maxY - dy : minY + dy;
-          if (inPatch.has(y * W + x)) ordered.push({ x, y });
-        }
+    // Chain monotone sub-cells nearest-endpoint first
+    if (chosen.length <= 1) return chosen[0] ?? [];
+    const used = new Uint8Array(chosen.length);
+    const ordered: Coordinates[] = [...chosen[0]];
+    used[0] = 1;
+    let cur = ordered[ordered.length - 1];
+    for (let step = 1; step < chosen.length; step++) {
+      let best = -1;
+      let rev = false;
+      let bestD = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < chosen.length; i++) {
+        if (used[i]) continue;
+        const c = chosen[i];
+        const ds = Math.abs(c[0].x - cur.x) + Math.abs(c[0].y - cur.y);
+        const de = Math.abs(c[c.length - 1].x - cur.x) + Math.abs(c[c.length - 1].y - cur.y);
+        if (ds < bestD) { bestD = ds; best = i; rev = false; }
+        if (de < bestD) { bestD = de; best = i; rev = true; }
       }
-    } else {
-      for (let y = minY; y <= maxY; y++) {
-        const rev = ((y - minY) & 1) === 1;
-        for (let dx = 0; dx <= maxX - minX; dx++) {
-          const x = rev ? maxX - dx : minX + dx;
-          if (inPatch.has(y * W + x)) ordered.push({ x, y });
-        }
-      }
+      if (best === -1) break;
+      used[best] = 1;
+      const arr = rev ? [...chosen[best]].reverse() : chosen[best];
+      for (const p of arr) ordered.push(p);
+      cur = ordered[ordered.length - 1];
     }
     return ordered;
   };
@@ -333,6 +430,17 @@ export function buildHeldKarpClusterTour(
     }
 
     while (batch.length > 0) {
+      batch.sort(
+        (a, b) =>
+          Math.min(
+            Math.abs(a.entry.x - anchor.x) + Math.abs(a.entry.y - anchor.y),
+            Math.abs(a.exit.x - anchor.x) + Math.abs(a.exit.y - anchor.y)
+          ) -
+          Math.min(
+            Math.abs(b.entry.x - anchor.x) + Math.abs(b.entry.y - anchor.y),
+            Math.abs(b.exit.x - anchor.x) + Math.abs(b.exit.y - anchor.y)
+          )
+      );
       let chunk = batch.splice(0, 12);
       if (chunk.length > 1) {
         chunk = solveHeldKarpBatch(grid, chunk, anchor, energyConfig, windConfig);

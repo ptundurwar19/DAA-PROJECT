@@ -231,7 +231,11 @@ export function assignVoronoiSectors(
 }
 
 /**
- * Capacity-constrained boundary flow balancing across active UAVs.
+ * DARP-inspired connected workload-balanced sector partitioning (Kapoutsis et al. 2017):
+ * 1. Computes exact BFS distance fields from each active UAV's launch seed.
+ * 2. Iteratively scales multiplicative per-UAV weights to equalize crop demand workload.
+ * 3. Repairs any orphan disconnected pockets and refines boundaries without breaking
+ *    3x3 local connectivity (zero articulation disconnection).
  */
 export function assignFlowBalancedSectors(
   grid: FieldGrid,
@@ -240,52 +244,263 @@ export function assignFlowBalancedSectors(
 ): Int8Array {
   const W = grid.width;
   const H = grid.height;
-  const owner = assignVoronoiSectors(grid, activeUavs, uavDockIndices);
+  const baseOwner = assignVoronoiSectors(grid, activeUavs, uavDockIndices);
 
-  const activeCount = activeUavs.filter(Boolean).length;
-  if (activeCount <= 1) return owner;
+  const activeIds: number[] = [];
+  for (let u = 0; u < activeUavs.length; u++) {
+    if (activeUavs[u]) activeIds.push(u);
+  }
+  if (activeIds.length <= 1) return baseOwner;
 
-  const counts = [0, 0, 0, 0];
-  let totalCrop = 0;
+  // Identify deterministic seed coordinate for each active UAV
+  const hubs = grid.getDockHubs();
+  const seedOffsets: [number, number][] = [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1],
+    [1, 1],
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+  ];
+  const dockUseCount = [0, 0, 0, 0];
+  const seeds: { u: number; x: number; y: number }[] = [];
+  for (const u of activeIds) {
+    const dockIdx = uavDockIndices ? (uavDockIndices[u] ?? u) : u;
+    const hub = hubs[dockIdx];
+    if (!hub) continue;
+    const c = hub.centerCoordinates;
+    if (!grid.isTraversable(c.x, c.y)) continue;
+    const occ = dockUseCount[dockIdx]++;
+    let sx = c.x;
+    let sy = c.y;
+    for (let k = occ; k < seedOffsets.length; k++) {
+      const cx = c.x + seedOffsets[k][0];
+      const cy = c.y + seedOffsets[k][1];
+      if (grid.isInBounds(cx, cy) && grid.isTraversable(cx, cy)) {
+        sx = cx;
+        sy = cy;
+        break;
+      }
+    }
+    seeds.push({ u, x: sx, y: sy });
+  }
+  if (seeds.length <= 1) return baseOwner;
+
+  // Precompute exact BFS distance fields from each seed
+  const queue = new Int16Array(TOTAL_CELLS * 2);
+  const distFields = new Map<number, Int16Array>();
+  for (const s of seeds) {
+    const dist = new Int16Array(TOTAL_CELLS);
+    dist.fill(10000);
+    let head = 0;
+    let tail = 0;
+    dist[s.y * W + s.x] = 0;
+    queue[tail++] = s.x;
+    queue[tail++] = s.y;
+    while (head < tail) {
+      const cx = queue[head++];
+      const cy = queue[head++];
+      const nd = dist[cy * W + cx] + 1;
+      for (const [dx, dy] of DIRS4) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+          const nIdx = ny * W + nx;
+          if (dist[nIdx] > nd && grid.isTraversable(nx, ny)) {
+            dist[nIdx] = nd;
+            queue[tail++] = nx;
+            queue[tail++] = ny;
+          }
+        }
+      }
+    }
+    distFields.set(s.u, dist);
+  }
+
+  let totalLoad = 0;
+  const cellLoad = new Float64Array(TOTAL_CELLS);
   for (let i = 0; i < TOTAL_CELLS; i++) {
-    if (grid.getCellByIndex(i) === CellType.UNCOV_CROP && owner[i] >= 0) {
-      counts[owner[i]]++;
-      totalCrop++;
+    if (grid.getCellByIndex(i) === CellType.UNCOV_CROP) {
+      const w = 1 + 0.35 * Math.max(0, grid.getDosageByIndex(i) - 1);
+      cellLoad[i] = w;
+      totalLoad += w;
+    }
+  }
+  if (totalLoad <= 0) return baseOwner;
+
+  const owner = new Int8Array(TOTAL_CELLS);
+  owner.fill(-1);
+  const weights = new Float64Array(4);
+  weights.fill(1.0);
+  const loads = new Float64Array(4);
+  const avgLoad = totalLoad / seeds.length;
+
+  // Iterative DARP multiplicative distance weighting
+  for (let iter = 0; iter < 24; iter++) {
+    loads.fill(0);
+    for (let i = 0; i < TOTAL_CELLS; i++) {
+      if (grid.getCellByIndex(i) === CellType.OBSTACLE) {
+        owner[i] = -1;
+        continue;
+      }
+      let bestU = -1;
+      let bestVal = Number.POSITIVE_INFINITY;
+      for (const s of seeds) {
+        const d = distFields.get(s.u)![i];
+        if (d >= 10000) continue;
+        const val = d * weights[s.u];
+        if (val < bestVal) {
+          bestVal = val;
+          bestU = s.u;
+        }
+      }
+      owner[i] = bestU;
+      if (bestU >= 0) loads[bestU] += cellLoad[i];
+    }
+
+    let minL = Number.POSITIVE_INFINITY;
+    let maxL = 0;
+    for (const s of seeds) {
+      if (loads[s.u] < minL) minL = loads[s.u];
+      if (loads[s.u] > maxL) maxL = loads[s.u];
+    }
+    if (maxL - minL <= 0.05 * avgLoad) break;
+
+    for (const s of seeds) {
+      const ratio = (loads[s.u] - avgLoad) / Math.max(1, avgLoad);
+      weights[s.u] = Math.max(0.8, Math.min(1.25, weights[s.u] * (1.0 + 0.25 * ratio)));
     }
   }
 
-  if (totalCrop === 0) return owner;
+  // Enforce strict per-UAV connectivity from its seed (reassign disconnected pockets)
+  const vis = new Uint8Array(TOTAL_CELLS);
+  for (const s of seeds) {
+    let head = 0;
+    let tail = 0;
+    const sIdx = s.y * W + s.x;
+    if (owner[sIdx] !== s.u) owner[sIdx] = s.u;
+    vis[sIdx] = 1;
+    queue[tail++] = s.x;
+    queue[tail++] = s.y;
+    while (head < tail) {
+      const cx = queue[head++];
+      const cy = queue[head++];
+      for (const [dx, dy] of DIRS4) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+          const nIdx = ny * W + nx;
+          if (vis[nIdx] === 0 && owner[nIdx] === s.u && grid.isTraversable(nx, ny)) {
+            vis[nIdx] = 1;
+            queue[tail++] = nx;
+            queue[tail++] = ny;
+          }
+        }
+      }
+    }
+  }
 
-  const targetMax = Math.ceil((totalCrop / activeCount) * 1.03);
+  // Reassign any cell disconnected from its assigned seed to a connected neighbor
+  for (let pass = 0; pass < 8; pass++) {
+    let fixedAny = false;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = y * W + x;
+        if (!grid.isTraversable(x, y) || vis[idx] === 1) continue;
+        for (const [dx, dy] of DIRS4) {
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+            const nIdx = ny * W + nx;
+            if (vis[nIdx] === 1 && owner[nIdx] >= 0) {
+              owner[idx] = owner[nIdx];
+              vis[idx] = 1;
+              fixedAny = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!fixedAny) break;
+  }
 
-  for (let pass = 0; pass < 45; pass++) {
+  // Local 3x3 connectivity-safe boundary smoothing to tighten load balance
+  const canFlipWithoutSplit = (x: number, y: number, u: number): boolean => {
+    const nbrs: [number, number][] = [];
+    for (const [dx, dy] of DIRS4) {
+      const nx = x + dx;
+      const ny = y + dy;
+      if (nx >= 0 && nx < W && ny >= 0 && ny < H && owner[ny * W + nx] === u) {
+        nbrs.push([nx, ny]);
+      }
+    }
+    if (nbrs.length <= 1) return true;
+    // Check that all u-owned 4-neighbors of (x, y) are mutually reachable inside the 3x3 ring excluding (x, y)
+    const ringVis = new Uint8Array(9);
+    const rq: [number, number][] = [nbrs[0]];
+    ringVis[(nbrs[0][1] - (y - 1)) * 3 + (nbrs[0][0] - (x - 1))] = 1;
+    let reached = 0;
+    while (rq.length > 0) {
+      const [cx, cy] = rq.pop()!;
+      reached++;
+      for (const [dx, dy] of DIRS4) {
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (Math.abs(nx - x) > 1 || Math.abs(ny - y) > 1) continue;
+        if (nx === x && ny === y) continue;
+        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+        const rIdx = (ny - (y - 1)) * 3 + (nx - (x - 1));
+        if (ringVis[rIdx] === 0 && owner[ny * W + nx] === u) {
+          ringVis[rIdx] = 1;
+          rq.push([nx, ny]);
+        }
+      }
+    }
+    // Every 4-neighbor in nbrs must be visited
+    for (const [nx, ny] of nbrs) {
+      if (ringVis[(ny - (y - 1)) * 3 + (nx - (x - 1))] === 0) return false;
+    }
+    return reached >= nbrs.length;
+  };
+
+  loads.fill(0);
+  for (let i = 0; i < TOTAL_CELLS; i++) {
+    if (owner[i] >= 0) loads[owner[i]] += cellLoad[i];
+  }
+  const targetMax = avgLoad * 1.03;
+
+  for (let pass = 0; pass < 20; pass++) {
     let changed = false;
-    for (let u = 0; u < 4; u++) {
-      if (!activeUavs[u] || counts[u] <= targetMax) continue;
-
-      for (let y = 0; y < H && counts[u] > targetMax; y++) {
-        for (let x = 0; x < W && counts[u] > targetMax; x++) {
+    for (const s of seeds) {
+      const u = s.u;
+      if (loads[u] <= targetMax) continue;
+      for (let y = 0; y < H && loads[u] > targetMax; y++) {
+        for (let x = 0; x < W && loads[u] > targetMax; x++) {
           const idx = y * W + x;
           if (owner[idx] !== u || grid.getCellByIndex(idx) !== CellType.UNCOV_CROP) continue;
-
+          if (grid.isDockZone(x, y)) continue;
+          if (!canFlipWithoutSplit(x, y, u)) continue;
           let bestNbr = -1;
-          let bestCnt = counts[u] - 1;
+          let bestLoad = loads[u] - cellLoad[idx];
           for (const [dx, dy] of DIRS4) {
             const nx = x + dx;
             const ny = y + dy;
             if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
               const nOwner = owner[ny * W + nx];
-              if (nOwner >= 0 && nOwner !== u && activeUavs[nOwner] && counts[nOwner] < bestCnt) {
-                bestCnt = counts[nOwner];
+              if (nOwner >= 0 && nOwner !== u && activeUavs[nOwner] && loads[nOwner] < bestLoad) {
+                bestLoad = loads[nOwner];
                 bestNbr = nOwner;
               }
             }
           }
-
           if (bestNbr !== -1) {
             owner[idx] = bestNbr;
-            counts[u]--;
-            counts[bestNbr]++;
+            loads[u] -= cellLoad[idx];
+            loads[bestNbr] += cellLoad[idx];
             changed = true;
           }
         }
@@ -461,4 +676,35 @@ export function optimizeDockLocationsKMedian(grid: FieldGrid): DockingHubConfig[
   return baseHubs.map((h, idx) =>
     createHubFromCenter(h.id, h.name, ordered[idx].x, ordered[idx].y)
   );
+}
+
+/**
+ * Unit IV Conflict-Free Dock Pad Interval Scheduling:
+ * Given current recharging/returning intervals per dock and pad capacity m,
+ * returns the earliest conflict-free start tick (waitTicks) for a new arrival at tick `eta`.
+ */
+export function computeDockPadWaitTicks(
+  dockIntervals: readonly (readonly [number, number][])[],
+  dockIdx: number,
+  etaTick: number,
+  padCapacity: number
+): number {
+  const intervals = dockIntervals[dockIdx];
+  if (!intervals || intervals.length === 0) return 0;
+  const cap = Math.max(1, padCapacity);
+  const sorted = [...intervals].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const padFreeAt = new Array<number>(cap).fill(0);
+  for (const [s, e] of sorted) {
+    let minPad = 0;
+    for (let p = 1; p < cap; p++) {
+      if (padFreeAt[p] < padFreeAt[minPad]) minPad = p;
+    }
+    const start = Math.max(s, padFreeAt[minPad]);
+    padFreeAt[minPad] = start + Math.max(1, e - s);
+  }
+  let earliestPad = padFreeAt[0];
+  for (let p = 1; p < cap; p++) {
+    if (padFreeAt[p] < earliestPad) earliestPad = padFreeAt[p];
+  }
+  return Math.max(0, earliestPad - etaTick);
 }

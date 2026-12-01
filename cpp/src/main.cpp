@@ -105,6 +105,22 @@ static int runVerify() {
   }
   std::cout << "[OK] Relocated MID_EDGES + fleetSize=1 achieved 100.0% coverage in "
             << sm.makespanTicks << " ticks\n";
+
+  // 7. 1-Dock (Small / Indian Farm) with 3 UAVs sharing Dock A
+  FieldGrid singleDockField = generateOpenAcreage(12, 6, true);
+  singleDockField.setDockHubs(getDockPreset("SINGLE_DOCK"), 1);
+  MissionOptions singleDockOpts;
+  singleDockOpts.algorithm = PROPOSED_FLOW_STC_V3;
+  singleDockOpts.fleetSize = 3;
+  singleDockOpts.energy.batteryCapacity = 150.0;
+  singleDockOpts.energy.tankCapacity = 60;
+  auto sdm = runCoverageMission(singleDockField, singleDockOpts);
+  if (!sdm.isComplete) {
+    std::cerr << "1-Dock 3-UAV contention coverage failed\n";
+    return 1;
+  }
+  std::cout << "[OK] 1-Dock (SINGLE_DOCK) 3-UAV shared depot achieved 100.0% coverage in "
+            << sdm.makespanTicks << " ticks\n";
   return 0;
 }
 
@@ -125,9 +141,9 @@ static void runBenchmark(int numSeeds, bool csvMode) {
 
     for (int s = 1; s <= numSeeds; ++s) {
       uint32_t us = static_cast<uint32_t>(s);
-      FieldGrid g = topo == 0 ? generateOpenAcreage(us, 5, true)
-                  : topo == 1 ? generateStructuredOrchard(us, 3, 0.35, 2, true)
-                  : topo == 2 ? generatePatchyHotspots(us, 11)
+      FieldGrid g = topo == 0 ? generateOpenAcreage(us, 6, true)
+                  : topo == 1 ? generateStructuredOrchard(us, 4, 0.25, 2, true)
+                  : topo == 2 ? generatePatchyHotspots(us, 15)
                   : topo == 3 ? generateTerracedMaze(us, true)
                               : generateSlopedVra(us, true);
       for (int a = 0; a < 6; ++a) {
@@ -195,9 +211,12 @@ static void runBenchmark(int numSeeds, bool csvMode) {
   }
 }
 
-static std::array<DockHub, 4> parseDocksArg(const std::string& arg) {
+static std::pair<std::array<DockHub, 4>, int> parseDocksArg(const std::string& arg) {
+  if (arg == "SINGLE_DOCK") {
+    return {getDockPreset("SINGLE_DOCK"), 1};
+  }
   if (arg == "CORNERS" || arg == "MID_EDGES" || arg == "CENTRAL_CROSS") {
-    return getDockPreset(arg);
+    return {getDockPreset(arg), 4};
   }
   std::vector<int> vals;
   std::string cur;
@@ -210,15 +229,20 @@ static std::array<DockHub, 4> parseDocksArg(const std::string& arg) {
     }
   }
   if (!cur.empty()) vals.push_back(std::atoi(cur.c_str()));
+  if (vals.size() == 2) {
+    std::array<DockHub, 4> hubs = getDockPreset("SINGLE_DOCK");
+    hubs[0] = makeHub("TL", "Farm Depot A", vals[0], vals[1]);
+    return {hubs, 1};
+  }
   if (vals.size() == 8) {
-    return {{
+    return {{{
         makeHub("TL", "Alpha", vals[0], vals[1]),
         makeHub("TR", "Bravo", vals[2], vals[3]),
         makeHub("BL", "Charlie", vals[4], vals[5]),
         makeHub("BR", "Delta", vals[6], vals[7])
-    }};
+    }}, 4};
   }
-  return getDockPreset("CORNERS");
+  return {getDockPreset("CORNERS"), 4};
 }
 
 static void runCompareJson(const std::string& topo,
@@ -231,31 +255,34 @@ static void runCompareJson(const std::string& topo,
                            const std::string& docksArg,
                            double slopeClimb = 0.9,
                            double payloadFactor = 0.28,
-                           int sparsePylons = 5,
-                           int rowSpacing = 3,
-                           double passageFreq = 0.35) {
+                           int sparsePylons = 6,
+                           int rowSpacing = 4,
+                           double passageFreq = 0.25) {
   FieldGrid g = (topo == "OPEN_ACREAGE")      ? generateOpenAcreage(seed, sparsePylons, true)
-              : (topo == "PATCHY_HOTSPOTS")   ? generatePatchyHotspots(seed, 11)
+              : (topo == "PATCHY_HOTSPOTS")   ? generatePatchyHotspots(seed, 15)
               : (topo == "TERRACED_MAZE")     ? generateTerracedMaze(seed, true)
               : (topo == "SLOPED_VRA_TERRAIN")? generateSlopedVra(seed, true)
                                               : generateStructuredOrchard(seed, rowSpacing, passageFreq, 2, true);
   if (!docksArg.empty() && docksArg != "CORNERS") {
-    auto customHubs = parseDocksArg(docksArg);
+    auto parsed = parseDocksArg(docksArg);
+    const auto& customHubs = parsed.first;
+    int dockCount = parsed.second;
     // Clear 1-cell clearance ring around custom docks matching TS environments
-    for (const auto& h : customHubs) {
+    for (int d = 0; d < dockCount; ++d) {
+      const auto& h = customHubs[d];
       for (int dy = -2; dy <= 2; ++dy) {
         for (int dx = -2; dx <= 2; ++dx) {
           int cx = h.center.x + dx;
           int cy = h.center.y + dy;
           if (FieldGrid::inBounds(cx, cy) && g.get(cx, cy) == OBSTACLE) {
-            g.set(cx, cy, UNCOV_CROP);
+            g.set(cx, cy, FALLOW);
             g.priority[FieldGrid::index(cx, cy)] = 1;
             g.demand[FieldGrid::index(cx, cy)] = 1;
           }
         }
       }
     }
-    g.setDockHubs(customHubs);
+    g.setDockHubs(customHubs, dockCount);
   }
 
   PlannerAlgo algos[6] = {

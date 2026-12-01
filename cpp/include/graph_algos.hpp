@@ -84,7 +84,8 @@ class WindTurnOracle {
 
     StateMinHeap heap;
     const auto& hubs = grid.hubs;
-    for (int d = 0; d < 4; ++d) {
+    int dockCount = std::max(1, std::min(4, grid.activeDockCount));
+    for (int d = 0; d < dockCount; ++d) {
       Coord c = hubs[d].center;
       if (!grid.isTraversable(c.x, c.y)) continue;
       int cIdx = FieldGrid::index(c.x, c.y);
@@ -343,7 +344,9 @@ inline MinCutResult computeDockMinCutEdmondsKarp(const FieldGrid& grid) {
     }
   }
 
-  for (const auto& h : grid.hubs) {
+  int dockCount = std::max(1, std::min(4, grid.activeDockCount));
+  for (int d = 0; d < dockCount; ++d) {
+    const auto& h = grid.hubs[d];
     int dIdx = FieldGrid::index(h.center.x, h.center.y);
     if (grid.isTraversable(h.center.x, h.center.y)) {
       addEdge(SRC, 2 * dIdx, INF);
@@ -424,13 +427,33 @@ inline std::array<int8_t, TOTAL_CELLS> assignVoronoiSectors(
   int head = 0, tail = 0;
 
   const auto& hubs = grid.hubs;
+  int dockCount = std::max(1, std::min(4, grid.activeDockCount));
+  static const int seedOffsets[9][2] = {
+      {0, 0}, {1, 0}, {0, 1}, {-1, 0}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+  int dockUseCount[4] = {0, 0, 0, 0};
+
   for (int u = 0; u < 4; ++u) {
     if (!activeUavs[u]) continue;
-    Coord c = hubs[u].center;
+    int dockIdx = u % dockCount;
+    Coord c = hubs[dockIdx].center;
     if (!grid.isTraversable(c.x, c.y)) continue;
-    owner[FieldGrid::index(c.x, c.y)] = static_cast<int8_t>(u);
-    queue[tail++] = static_cast<int16_t>(c.x);
-    queue[tail++] = static_cast<int16_t>(c.y);
+    int occ = dockUseCount[dockIdx]++;
+    int sx = c.x, sy = c.y;
+    for (int k = occ; k < 9; ++k) {
+      int cx = c.x + seedOffsets[k][0];
+      int cy = c.y + seedOffsets[k][1];
+      if (grid.isTraversable(cx, cy) && owner[FieldGrid::index(cx, cy)] == -1) {
+        sx = cx;
+        sy = cy;
+        break;
+      }
+    }
+    int sIdx = FieldGrid::index(sx, sy);
+    if (owner[sIdx] == -1) {
+      owner[sIdx] = static_cast<int8_t>(u);
+      queue[tail++] = static_cast<int16_t>(sx);
+      queue[tail++] = static_cast<int16_t>(sy);
+    }
   }
 
   while (head < tail) {
@@ -461,16 +484,37 @@ inline std::array<int8_t, TOTAL_CELLS> assignFlowBalancedSectors(
   if (activeIds.size() <= 1) return baseOwner;
 
   const auto& hubs = grid.hubs;
+  int dockCount = std::max(1, std::min(4, grid.activeDockCount));
+  static const int seedOffsets[9][2] = {
+      {0, 0}, {1, 0}, {0, 1}, {-1, 0}, {0, -1}, {1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+  int dockUseCount[4] = {0, 0, 0, 0};
+  std::array<Coord, 4> seedCoords{};
   std::vector<std::array<int16_t, TOTAL_CELLS>> distFields(4);
   std::array<int16_t, TOTAL_CELLS * 2> bfsQ;
   for (int u : activeIds) {
     distFields[u].fill(10000);
-    Coord c = hubs[u].center;
-    if (!grid.isTraversable(c.x, c.y)) continue;
+    int dockIdx = u % dockCount;
+    Coord c = hubs[dockIdx].center;
+    if (!grid.isTraversable(c.x, c.y)) {
+      seedCoords[u] = {-1, -1};
+      continue;
+    }
+    int occ = dockUseCount[dockIdx]++;
+    int sx = c.x, sy = c.y;
+    for (int k = occ; k < 9; ++k) {
+      int cx = c.x + seedOffsets[k][0];
+      int cy = c.y + seedOffsets[k][1];
+      if (grid.isTraversable(cx, cy)) {
+        sx = cx;
+        sy = cy;
+        break;
+      }
+    }
+    seedCoords[u] = {sx, sy};
     int h = 0, t = 0;
-    distFields[u][FieldGrid::index(c.x, c.y)] = 0;
-    bfsQ[t++] = static_cast<int16_t>(c.x);
-    bfsQ[t++] = static_cast<int16_t>(c.y);
+    distFields[u][FieldGrid::index(sx, sy)] = 0;
+    bfsQ[t++] = static_cast<int16_t>(sx);
+    bfsQ[t++] = static_cast<int16_t>(sy);
     while (h < t) {
       int cx = bfsQ[h++], cy = bfsQ[h++];
       int16_t nd = distFields[u][FieldGrid::index(cx, cy)] + 1;
@@ -493,7 +537,7 @@ inline std::array<int8_t, TOTAL_CELLS> assignFlowBalancedSectors(
   double totalLoad = 0.0;
   for (int i = 0; i < TOTAL_CELLS; ++i) {
     if (grid.cells[i] == UNCOV_CROP) {
-      double w = 1.0 + 0.35 * std::max(0.0, grid.getDosage(i) - 1.0);
+      double w = 1.0 + 0.06 * std::max(0.0, grid.getDosage(i) - 1.0);
       cellLoad[i] = w;
       totalLoad += w;
     }
@@ -544,8 +588,8 @@ inline std::array<int8_t, TOTAL_CELLS> assignFlowBalancedSectors(
   std::array<uint8_t, TOTAL_CELLS> vis;
   vis.fill(0);
   for (int u : activeIds) {
-    Coord c = hubs[u].center;
-    if (!grid.isTraversable(c.x, c.y)) continue;
+    Coord c = seedCoords[u];
+    if (c.x < 0 || !grid.isTraversable(c.x, c.y)) continue;
     int sIdx = FieldGrid::index(c.x, c.y);
     owner[sIdx] = static_cast<int8_t>(u);
     vis[sIdx] = 1;
@@ -719,19 +763,18 @@ inline std::vector<Coord> solveHeldKarpClusterOrder(const FieldGrid& grid,
     auto p0 = findWindTurnPathAStar(grid, startPoint, EAST, clusters[i].entry, cfg, wind);
     auto p0r = findWindTurnPathAStar(grid, startPoint, EAST, clusters[i].exit, cfg, wind);
     startCost[i] = std::min(p0.path.empty() ? 1e6 : p0.energyCost, p0r.path.empty() ? 1e6 : p0r.energyCost);
-    int dBack = std::min(std::abs(clusters[i].exit.x - startPoint.x) + std::abs(clusters[i].exit.y - startPoint.y),
-                         std::abs(clusters[i].entry.x - startPoint.x) + std::abs(clusters[i].entry.y - startPoint.y));
-    endCost[i] = static_cast<double>(dBack) * cfg.moveEnergy * 0.6;
+    endCost[i] = 0.0;
     for (int j = 0; j < K; ++j) {
       if (i == j) continue;
-      int dEE = std::abs(clusters[i].exit.x - clusters[j].entry.x) + std::abs(clusters[i].exit.y - clusters[j].entry.y);
-      int dES = std::abs(clusters[i].exit.x - clusters[j].exit.x) + std::abs(clusters[i].exit.y - clusters[j].exit.y);
-      int dSE = std::abs(clusters[i].entry.x - clusters[j].entry.x) + std::abs(clusters[i].entry.y - clusters[j].entry.y);
-      int dSS = std::abs(clusters[i].entry.x - clusters[j].exit.x) + std::abs(clusters[i].entry.y - clusters[j].exit.y);
-      int bestManh = std::min(std::min(dEE, dES), std::min(dSE, dSS));
+      Coord fromPt = clusters[i].exit, tgtPt = clusters[j].entry;
+      int bestManh = 1000000;
+      for (const auto& ca : clusters[i].cells) {
+        for (const auto& cb : clusters[j].cells) {
+          int d = std::abs(ca.x - cb.x) + std::abs(ca.y - cb.y);
+          if (d < bestManh) { bestManh = d; fromPt = ca; tgtPt = cb; }
+        }
+      }
       if (bestManh <= 25) {
-        Coord fromPt = std::min(dEE, dES) <= std::min(dSE, dSS) ? clusters[i].exit : clusters[i].entry;
-        Coord tgtPt = std::min(dES, dSS) < std::min(dEE, dSE) ? clusters[j].exit : clusters[j].entry;
         auto pij = findWindTurnPathAStar(grid, fromPt, EAST, tgtPt, cfg, wind);
         trans[i][j] = pij.path.empty() ? 1e6 : pij.energyCost;
       } else {
@@ -779,20 +822,81 @@ inline std::vector<Coord> solveHeldKarpClusterOrder(const FieldGrid& grid,
   }
   std::reverse(order.begin(), order.end());
 
+  auto orientCluster = [&](const std::vector<Coord>& cells, Coord anch, const Coord* nxtPtr) {
+    if (cells.size() <= 2 || cells.size() > 49) {
+      int dE = std::abs(cells.front().x - anch.x) + std::abs(cells.front().y - anch.y);
+      int dX = std::abs(cells.back().x - anch.x) + std::abs(cells.back().y - anch.y);
+      if (dX < dE) {
+        std::vector<Coord> r(cells.rbegin(), cells.rend());
+        return r;
+      }
+      return cells;
+    }
+    std::array<uint8_t, TOTAL_CELLS> inSet;
+    inSet.fill(0);
+    int minX = GRID_W, maxX = -1, minY = GRID_H, maxY = -1;
+    for (const auto& c : cells) {
+      inSet[FieldGrid::index(c.x, c.y)] = 1;
+      minX = std::min(minX, c.x); maxX = std::max(maxX, c.x);
+      minY = std::min(minY, c.y); maxY = std::max(maxY, c.y);
+    }
+    std::vector<Coord> best = cells;
+    double bestSc = 1e12;
+    for (int vert = 0; vert < 2; ++vert) {
+      for (int revO = 0; revO < 2; ++revO) {
+        for (int revI = 0; revI < 2; ++revI) {
+          std::vector<Coord> seq;
+          bool flip = revI != 0;
+          if (vert) {
+            for (int ox = minX; ox <= maxX; ++ox) {
+              int x = revO ? maxX - (ox - minX) : ox;
+              bool em = false;
+              for (int oy = minY; oy <= maxY; ++oy) {
+                int y = flip ? maxY - (oy - minY) : oy;
+                if (inSet[FieldGrid::index(x, y)]) { seq.push_back({x, y}); em = true; }
+              }
+              if (em) flip = !flip;
+            }
+          } else {
+            for (int oy = minY; oy <= maxY; ++oy) {
+              int y = revO ? maxY - (oy - minY) : oy;
+              bool em = false;
+              for (int ox = minX; ox <= maxX; ++ox) {
+                int x = flip ? maxX - (ox - minX) : ox;
+                if (inSet[FieldGrid::index(x, y)]) { seq.push_back({x, y}); em = true; }
+              }
+              if (em) flip = !flip;
+            }
+          }
+          if (seq.size() != cells.size()) continue;
+          double sc = std::abs(seq[0].x - anch.x) + std::abs(seq[0].y - anch.y);
+          if (nxtPtr) {
+            sc += 0.35 * (std::abs(seq.back().x - nxtPtr->x) + std::abs(seq.back().y - nxtPtr->y));
+          }
+          int prevH = -1;
+          for (size_t i = 1; i < seq.size(); ++i) {
+            int dx = seq[i].x - seq[i - 1].x, dy = seq[i].y - seq[i - 1].y;
+            int manh = std::abs(dx) + std::abs(dy);
+            int nh = std::abs(dx) >= std::abs(dy) ? (dx >= 0 ? EAST : WEST) : (dy >= 0 ? SOUTH : NORTH);
+            int t = prevH == -1 ? 0 : countTurns90(static_cast<uint8_t>(prevH), static_cast<uint8_t>(nh));
+            sc += manh + t * 1.4;
+            prevH = nh;
+          }
+          if (sc < bestSc) { bestSc = sc; best = std::move(seq); }
+        }
+      }
+    }
+    return best;
+  };
+
   std::vector<Coord> out;
   Coord anchor = startPoint;
-  for (int idx : order) {
-    int dE = std::abs(clusters[idx].entry.x - anchor.x) + std::abs(clusters[idx].entry.y - anchor.y);
-    int dX = std::abs(clusters[idx].exit.x - anchor.x) + std::abs(clusters[idx].exit.y - anchor.y);
-    if (dX < dE) {
-      for (int k = static_cast<int>(clusters[idx].cells.size()) - 1; k >= 0; --k) {
-        out.push_back(clusters[idx].cells[k]);
-      }
-      anchor = clusters[idx].entry;
-    } else {
-      out.insert(out.end(), clusters[idx].cells.begin(), clusters[idx].cells.end());
-      anchor = clusters[idx].exit;
-    }
+  for (size_t ci = 0; ci < order.size(); ++ci) {
+    int idx = order[ci];
+    const Coord* nxt = (ci + 1 < order.size()) ? &clusters[order[ci + 1]].entry : nullptr;
+    auto oriented = orientCluster(clusters[idx].cells, anchor, nxt);
+    out.insert(out.end(), oriented.begin(), oriented.end());
+    anchor = out.back();
   }
   return out;
 }
@@ -990,7 +1094,7 @@ inline std::vector<Coord> buildHeldKarpClusterTour(const FieldGrid& grid,
     std::vector<std::vector<uint8_t>> keep(n, std::vector<uint8_t>(Wcap + 1, 0));
     for (int i = 0; i < n; ++i) {
       int wt = std::max(1, remaining[i].demandSum);
-      int val = remaining[i].prioritySum;
+      int val = remaining[i].prioritySum * 10 + 1;
       for (int w = Wcap; w >= wt; --w) {
         if (dp[w - wt] + val > dp[w]) {
           dp[w] = dp[w - wt] + val;

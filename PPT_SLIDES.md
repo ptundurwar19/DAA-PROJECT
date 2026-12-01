@@ -4,94 +4,102 @@
 
 ## Slide 1: Title Slide
 **Energy-Aware, Refill-Constrained Multi-UAV Coverage Path Planning for Precision Agriculture**
-- **Focus:** Optimal Multi-Drone Field Coverage under Battery, Tank Refilling, Obstacles & Environmental Constraints
-- **Platform:** Native C++14 Solver Engine + Interactive React / TypeScript Workbench
-- **Objective:** Guarantee **100% crop coverage** while minimizing **Energy**, **90° Turns**, **Mission Time**, and **Dock Queue Delays**
+- **Focus:** Multi-Drone Field Coverage under Battery, Tank Refilling, Real Row-Crop Layouts & Shared-Dock Contention
+- **Platform:** Interactive React 19 / TypeScript Workbench + Native C++14 Solver Engine
+- **Goal:** Guarantee **100% crop coverage** while minimizing **Energy**, **90° Turns**, **Mission Time**, and **Dock Queue Delays**
 
 ---
 
 ## Slide 2: Problem Statement & Motivation
-- **Why Standard Grid Coverage Fails in Real Farming:**
-  - Classic planners treat every move as equal cost and assume infinite battery and chemical capacity.
+- **Why Standard Grid Coverage Fails on Real Farms:**
+  - Classical planners assume infinite battery/tank capacity, empty flat squares, and single fixed flight costs.
+  - Smallholder & Indian farms often operate **1 shared central depot (`1-Dock`)** rather than multi-corner stations.
 - **Our Problem Statement:**
-  - Route `1–4` agricultural UAVs over a `40×40` (`1,600`-cell) heterogeneous farm with `4` docking hubs to achieve **100% coverage** while handling:
-    1. **Battery & Tank Refilling:** Finite battery (`170 E`) and spray tank (`80 L`) requiring safe multi-sortie dock returns without pad congestion.
-    2. **Diverse Obstacles:** No-Fly Zones (NFZ), Trees, Pylons, Terrain Rocks, and Protected/Pre-Sprayed Plants.
-    3. **Crops & Field Conditions:** Variable dosages (`0.5x–3.0x`), priority pest hotspots, terrain slopes, wind drift, and mid-flight UAV faults.
+  - Route `1–4` agricultural UAVs over a `40×40` (`1,600`-cell) realistic farm (`UNCOV_CROP` beds + `FALLOW` tractor furrows & headlands) with **`1` or `4` docking hubs** to achieve **100% coverage** under:
+    1. **Finite Battery (`170 E`) & Tank (`80 L`):** Multi-sortie refilling without pad queue hover delays.
+    2. **Diverse Obstacles:** No-Fly Zones (NFZ), Tree Hedgerows, Power Pylons, Boulders, and Protected Plants.
+    3. **Coupled Agricultural Conditions:** Wind drift, elevation slope (`0–6`), payload weight drop, VRA dosages (`0.5x–3x`), and dynamic mid-flight faults/NFZs.
 
 ---
 
-## Slide 3: Physical Constraints & Field Model
+## Slide 3: Field Scenarios & Physical Energy Model
 - **Coupled Step Energy Model:**
-  $$\text{Energy} = (\text{Base Move} \times \text{Wind} + \text{Slope Climb}) \times (1 + 0.28 \cdot \text{TankRatio}) + \text{90° Turn} + \text{Spray}$$
-- **5 Specialized Field Topologies + Interactive Designer:**
-  - Open Acreage • Structured Orchard • Patchy Spot-Spray • Terraced Maze • Sloped VRA Terrain
-- **Agronomic Modes & Flight Rules:**
-  - Fertilizer (`0.5x–3x` VRA), Pesticide (blight spots), Weedicide (inter-row), plus `STRICT` vs `OVERFLY_LOW` obstacle rules.
+  $$\text{Energy} = (\text{Base} \times \text{Wind} + \text{Slope}) \times (1 + 0.28 \cdot \text{TankRatio}) + \text{90° Turn} + \text{Spray} + \text{HoverWait}$$
+- **5 Realistic Row-Crop Farm Topologies + 1-Dock Small Farm Mode:**
+  1. **Row-Crop Commercial Farm (`OPEN_ACREAGE`)**: Horizontal crop beds + `FALLOW` tractor furrows + `6` pylons.
+  2. **Structured Orchard (`STRUCTURED_ORCHARD`)**: `[Tree Hedgerow | Crop Bed | Pruning Aisle]` bays + central canopy.
+  3. **Spot-Spray Pest Patches (`PATCHY_HOTSPOTS`)**: `15` isolated planted plots with `55%` urgent blight hotspots (`3x` priority).
+  4. **Terraced Hillside Maze (`TERRACED_MAZE`)**: Stepped stone retaining walls (`elev 0..3`) with staggered gates.
+  5. **Sloped Contour Row-Crops (`SLOPED_VRA_TERRAIN`)**: Concentric hillside terraces (`elev 0..6`), `FALLOW` contour bunds & `2x–3x` VRA zones.
 
 ---
 
 ## Slide 4: Literature Review
-1. **Choset (2000) — *Boustrophedon Cellular Decomposition (BCD)*:**
-   - Uses sweep-line critical points to split non-convex obstacle areas into clean monotone sub-cells.
+1. **Choset (2000) — *Boustrophedon Cellular Decomposition*:**
+   - Splits non-convex obstacle regions into monotone sweep cells to avoid wasted turns.
 2. **Gabriely & Rimon (2002) & Hazon & Kaminka (2008) — *STC / MSTC*:**
-   - Builds a Minimum Spanning Tree over $2\times2$ cells and walks its perimeter in $O(V)$ with zero backtracking and multi-drone fault tolerance.
+   - Uses Spanning Tree perimeter traversal over $2\times2$ blocks for linear-time fault-tolerant coverage.
 3. **Kapoutsis et al. (2017) — *DARP (Divide Areas Algorithm)*:**
-   - Iteratively adjusts distance weights to partition obstacle grids into balanced, connected multi-UAV sectors.
+   - Iteratively adjusts distance weights to partition complex obstacle grids into balanced, connected robot sectors.
 4. **Di Franco & Buttazzo (2016) — *Energy-Aware UAV CPP*:**
-   - Models turn/acceleration energy drain and triggers online Return-to-Launch (`RTL`) before battery depletion.
+   - Captures turn/velocity energy costs and safe online Return-to-Launch (`RTL`) triggers.
 5. **Golden & Wong (1981) / *EVRP-TSPWR*:**
-   - Formulates finite chemical tank, payload weight drain, and depot refilling as Capacitated Routing (NP-hard).
+   - Models finite spray payload, payload-dependent energy drain, and capacitated depot refilling (NP-hard).
 
 ---
 
-## Slide 5: Algorithms Implemented & Compared
-1. **Greedy Nearest-Frontier + BFS:** Baseline nearest-cell heuristic with unweighted BFS dock return.
-2. **Choset BCD Sweep:** Critical-point cellular decomposition + crosswind passes (excels on *Open Acreage*).
-3. **Wall-Follow DFS + Wind/Slope A\*:** Warnsdorff degree-aware DFS + `(x, y, heading)` A\* jumps (excels on *Terraced Maze & Orchard*).
-4. **0/1 Knapsack + Held-Karp DP:** Tank-bounded Knapsack sortie packing + exact Bitmask TSP (tailored for *Patchy Spot-Spray*).
-5. **DARP + MST-STC + Flow Scheduler (Proposed):** Connected DARP sectors + Prim MST-STC + Edmonds-Karp Min-Cut bottlenecks + Conflict-Free Dock Interval Scheduling (lowest *Hotspot Latency*).
-6. **Simulated Annealing 2-Opt VRA:** Local search optimizing strip order & direction under slope, payload weight & VRA (excels on *Sloped VRA Terrain*).
+## Slide 5: Algorithms Implemented & Core Innovation
+- **Six Implemented Solvers:**
+  1. **Greedy Nearest-Neighbor + BFS:** Simple uncoordinated local baseline.
+  2. **Divide & Conquer Spatial Bisection + Dijkstra:** Recursively splits obstacle regions into clean monotone row-crop blocks (`OPEN_ACREAGE`).
+  3. **Backtracking DFS + Wind/Slope A\*:** Wall-hugging DFS with heading-aware Wind/Slope A\* escapes (`TERRACED_MAZE`).
+  4. **0/1 Knapsack + Held-Karp TSP DP:** Tank-bounded Knapsack sortie packing + exact Bitmask TSP (`PATCHY_HOTSPOTS`).
+  5. **Max-Flow + Prim's MST + Conflict-Free Dock Scheduler (Proposed):** Connects DARP sectors, Edmonds-Karp Min-Cut bottlenecks, Prim's MST-STC bays, and online sortie re-anchoring (`STRUCTURED_ORCHARD`).
+  6. **TSP Approximation (Prim's MST + Matching + 2-Opt):** Christofides-style MST + odd-endpoint matching + 2-Opt over slope climb, payload mass & refill cost (`SLOPED_VRA_TERRAIN`).
+- **Key Algorithmic Innovations:**
+  - **$O(1)$ Reverse-Dijkstra Safety Oracle:** Precomputes exact minimum `(cell, heading)` RTL energy back to nearest dock with payload coupling.
+  - **Conflict-Free Dock Interval Scheduler:** Reserves future pad `[ETA, ETA + recharge]` intervals across shared/`1-Dock` hubs to curb airborne hover waste.
 
 ---
 
-## Slide 6: Problem Complexity & Mathematical Model
-- **Why Exact Optimization Doesn't Scale Alone (NP-Hard):**
-  - Even single-UAV zero-revisit coverage with obstacles reduces from **Grid Hamiltonian Cycle**; adding tank limits and hotspots generalizes **0/1 Knapsack** and **Capacitated VRP**.
-- **Integer Linear Programming (ILP) Formulation:**
-  - **Variables:** Flight edges $x_{u,i,j,t}$, spray actions $s_{u,i,t}$, dock refills $r_{u,d,t}$, battery $B_{u,t}$, tank $Q_{u,t}$.
-  - **Objective:** Minimize total flight, wind, turn, slope, payload, spray, and hover-wait energy + makespan.
-  - **Constraints:** 100% crop coverage, obstacle exclusion, payload-coupled battery SoC, tank refill resets, and dock pad capacity ($\le C_{\text{pad}}$).
+## Slide 6: Complexity & Mathematical Formulation
+- **Computational Intractability (NP-Hard):**
+  - Exact zero-revisit grid coverage with obstacles reduces from **Grid Hamiltonian Cycle**; finite tank capacity and variable VRA demands generalize **0/1 Knapsack** and **Capacitated VRP**.
+- **Optimization Formulation (ILP):**
+  - **Decision Variables:** UAV step edges $x_{u,i,j,t}$, spray actions $s_{u,i,t}$, dock refills $r_{u,d,t}$, battery state $B_{u,t}$, spray tank $Q_{u,t}$.
+  - **Objective:** Minimize total flight, wind, turn, slope climb, payload mass, spray, and dock hover-wait energy + makespan.
+  - **Constraints:** `100%` crop coverage, obstacle exclusion, payload-coupled battery SoC, tank refill resets, and pad concurrency $\le C_{\text{pad}}$ (critical under `1-Dock` contention).
 
 ---
 
-## Slide 7: System Architecture & Features Built
-- **Dual-Runtime Engine (TypeScript + C++14 Parity):**
-  - `1,600`-cell typed grids, deterministic `Mulberry32` PRNG, BFS connectivity validator, and Reverse-Dijkstra Safety Oracle (`O(1)` RTL energy lookup).
-- **Interactive Workbench:**
-  - **Field & Dock Designer:** Paint 5 obstacle types, elevation & VRA dosages; drag/relocate docks or run **k-Median Depot Optimization**.
-  - **Side-by-Side Race & Benchmark Lab:** Real-time multi-algorithm race + automated **Planner Advisor** recommending the best solver for any custom map.
-- **Live GCS & Real Autopilot Export:**
-  - Issue `HOLD / RESUME / RTL / Blight Rush`, inject mid-flight faults, NFZs & wind shifts, and export **QGroundControl `.plan`** & **MAVLink `.waypoints`**.
+## Slide 7: System Architecture & Interactive Features
+- **Engine & Verification:**
+  - Deterministic `Mulberry32` PRNG, BFS connectivity auto-repair, and **13/13** headless verification suites (`100%` coverage invariant).
+- **Workbench Capabilities:**
+  - **1-Dock (`SINGLE_DOCK`) & 4-Dock Presets + k-Median Depot Optimization:** Switch between smallholder central `1-Dock` and commercial `4-Dock` layouts (`k = 1` or `4`).
+  - **Interactive Field & Scout Modes:** Paint obstacles/elevations/VRA zones; switch **Fertilizer / Pesticide / Weedicide** Scout maps and `STRICT` vs `OVERFLY_LOW` flight rules.
+  - **Live Race, Advisor & Real Autopilot Export:** Real-time multi-algorithm race, automated **Planner Advisor**, mid-mission `FAULT / HOLD / RESUME / RTL / HOTSPOT_RUSH` injection, and **QGroundControl `.plan`** / **MAVLink `.waypoints`** export.
 
 ---
 
-## Slide 8: Empirical Results & Verification
-- **Verification:** `12/12` headless TS tests, C++14 `--verify` suite, and **100.0% coverage** across all **6 algorithms × 5 topologies** (15 TS seeds & 10 C++ seeds).
-- **Key Findings (No Single Solver Wins Every Field):**
-  - **Open Acreage:** SA 2-Opt (`+9.4%` energy) & Choset BCD (`+9.2%`, `261` vs `375` turns).
-  - **Terraced Maze & Orchard:** Wind-A\* + DFS (`+16.0%` & `+9.4%` energy saved); Choset BCD & Held-Karp upgrades cut Maze energy by `360–2,386 E`.
-  - **Patchy Hotspots:** 0/1 Knapsack + Held-Karp DP (`+2.2%` energy, `149` vs `186` turns).
-  - **Sloped VRA Terrain:** SA 2-Opt VRA (`+4.0%` energy, `288` vs `392` turns).
-  - **Fastest Pest Response:** DARP + MST-STC achieves lowest hotspot latency (`238–246` ticks).
+## Slide 8: Empirical Results (15 Seeds × 5 Farm Topologies = 450 Runs)
+Every solver achieved **100.0% crop coverage**, and **each farm scenario crowned its specialized algorithm**:
+
+| Farm Scenario | Winning Algorithm | Avg Energy | Saved vs Greedy | Turns90 | Revisit% |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Row-Crop Commercial Farm** (`OPEN_ACREAGE`) | **D&C + Dijkstra** | `1844.3 E` | **`+22.9%`** | `151` *(min)* | `13.2%` |
+| **Structured Orchard** (`STRUCTURED_ORCHARD`) | **Flow + MST + Dock Sched** *(Proposed)* | `1528.3 E` | **`+4.6%`** | `157` *(min)* | `10.8%` *(min)* |
+| **Spot-Spray Pest Patches** (`PATCHY_HOTSPOTS`) | **0/1 Knapsack + Held-Karp DP** | `956.1 E` | **`+3.7%`** | `116` *(min)* | `6.5%` *(min)* |
+| **Terraced Hillside Maze** (`TERRACED_MAZE`) | **Backtrack DFS + Wind-A\*** | `2769.7 E` | **`+9.6%`** | `378` *(min)* | `26.0%` *(min)* |
+| **Sloped Contour Row-Crops** (`SLOPED_VRA_TERRAIN`) | **TSP Approx + 2-Opt** | `2996.5 E` | **`+3.3%`** | `252` | `18.5%` |
 
 ---
 
 ## Slide 9: Conclusion & Future Scope
 - **Conclusion:**
-  - Built an end-to-end **Multi-UAV Precision Agriculture Mission Planner** handling battery limits, tank refilling, dock contention, heterogeneous obstacles, VRA dosages, wind, and slope.
-  - Demonstrated both theoretically and empirically why terrain and operational constraints determine the winning algorithm.
-  - Bridged simulation to real drones via **Native C++14 execution** and **QGC / MAVLink autopilot export**.
+  - Designed a multi-UAV agricultural mission planner unifying **realistic row-crop fields**, **1-Dock smallholder contention**, **coupled drone physics**, and **6 distinct algorithmic paradigms**.
+  - Proved empirically across `450` runs that terrain & farm geometry dictate the optimal solver (`+3.3%` to `+22.9%` energy savings, zero single-algorithm dominance).
+  - Bridged theory to field readiness via **QGroundControl `.plan`** and **MAVLink `.waypoints`** export.
 - **Future Scope:**
-  - Mobile ground refill/battery-swapping rovers (synchronized truck–UAV routing).
-  - Live multispectral drone feed integration & PX4 SITL / ROS 2 hardware-in-the-loop testing.
+  - Synchronized mobile ground refill rover + multi-UAV routing for oversized fields.
+  - Hardware-in-the-loop (PX4 SITL / ROS 2) flight validation with live multispectral camera streams.

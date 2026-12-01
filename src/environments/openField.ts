@@ -1,26 +1,28 @@
 /**
- * Open Acreage Field Topology Generator.
- * Represents a broad, unobstructed commercial crop field with 4 corner docking stations
- * and sparse deterministic agricultural infrastructure (e.g., center-pivot irrigation pylons).
+ * Row-Crop Commercial Farm Topology Generator (OPEN_ACREAGE).
+ * Represents a broad commercial farm with perimeter FALLOW headlands, a central
+ * north-south tractor access road, east-west planted crop beds separated by 1-cell
+ * FALLOW irrigation furrows, and sparse deterministic irrigation pylons.
+ * Structurally favors Unit II Divide & Conquer Spatial Bisection + Dijkstra.
  * STRICT CONSTRAINT: Pure TypeScript; ZERO React/DOM.
  */
 
 import { FieldGrid } from '../simulation/FieldGrid';
-import { CellType, DockingHubConfig, ObstacleKind } from '../simulation/types';
+import { CellType, DockingHubConfig, GRID_HEIGHT, GRID_WIDTH, ObstacleKind } from '../simulation/types';
 import { SeededRNG } from '../simulation/rng';
 import { validateFieldConnectivity } from '../simulation/connectivity';
 import { stampPestHotspots } from './hotspotField';
 
 export interface OpenFieldOptions {
   seed: number;
-  /** Number of sparse obstacles (irrigation towers/pylons), 0 to 20. Default 8 */
+  /** Number of sparse obstacles (irrigation towers/pylons), 0 to 20. Default 6 */
   sparsePylonCount?: number;
   withHotspots?: boolean;
   customDocks?: readonly DockingHubConfig[];
 }
 
 export function generateOpenAcreage(options: OpenFieldOptions): FieldGrid {
-  const { seed, sparsePylonCount = 8, withHotspots = true, customDocks } = options;
+  const { seed, sparsePylonCount = 6, withHotspots = true, customDocks } = options;
   const rng = new SeededRNG(seed);
   const grid = new FieldGrid();
 
@@ -28,8 +30,19 @@ export function generateOpenAcreage(options: OpenFieldOptions): FieldGrid {
     grid.setDockHubs(customDocks);
   }
 
-  // 1. Fill entire grid with UNCOV_CROP (0) and stamp active docking hubs
+  // 1. Start clean, then stamp realistic perimeter headlands, central farm road, and crop beds
   grid.clear();
+  for (let y = 0; y < GRID_HEIGHT; y++) {
+    for (let x = 0; x < GRID_WIDTH; x++) {
+      if (grid.isDockZone(x, y)) continue;
+      const isHeadland = x < 3 || x >= GRID_WIDTH - 3 || y < 3 || y >= GRID_HEIGHT - 3;
+      const isCentralRoad = x === 19 || x === 20;
+      const isFurrow = !isHeadland && (y - 3) % 3 === 2;
+      if (isHeadland || isCentralRoad || isFurrow) {
+        grid.setCell(x, y, CellType.FALLOW);
+      }
+    }
+  }
 
   // 2. Protect active 3x3 docking hubs and 2-cell buffer clearance zones around them
   const hubs = grid.getDockHubs();
@@ -45,29 +58,29 @@ export function generateOpenAcreage(options: OpenFieldOptions): FieldGrid {
     return false;
   };
 
-  // 3. Place sparse isolated physical obstacles (irrigation towers, weather masts, pylons)
+  // 3. Place sparse isolated physical obstacles (irrigation towers, weather masts, pylons) inside crop beds
   let placed = 0;
   let attempts = 0;
-  const maxAttempts = sparsePylonCount * 50;
+  const maxAttempts = sparsePylonCount * 60;
 
   while (placed < sparsePylonCount && attempts < maxAttempts) {
     attempts++;
-    const x = rng.nextInt(3, grid.width - 4);
-    const y = rng.nextInt(3, grid.height - 4);
+    const x = rng.nextInt(4, GRID_WIDTH - 5);
+    const y = rng.nextInt(4, GRID_HEIGHT - 5);
 
     if (isProtectedArea(x, y)) continue;
-    if (grid.getCell(x, y) === CellType.OBSTACLE) continue;
+    if (x >= 18 && x <= 21) continue; // Keep central tractor road clear
+    if (grid.getCell(x, y) !== CellType.UNCOV_CROP) continue;
 
-    // Check that we do not cluster obstacles directly adjacent to each other
+    // Avoid clustering obstacles adjacent to each other
     let hasAdjacentObstacle = false;
-    for (let dy = -1; dy <= 1; dy++) {
+    for (let dy = -1; dy <= 1 && !hasAdjacentObstacle; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         if (grid.getCell(x + dx, y + dy) === CellType.OBSTACLE) {
           hasAdjacentObstacle = true;
           break;
         }
       }
-      if (hasAdjacentObstacle) break;
     }
 
     if (!hasAdjacentObstacle) {
@@ -79,10 +92,9 @@ export function generateOpenAcreage(options: OpenFieldOptions): FieldGrid {
   // 4. Ensure docking hubs are cleanly stamped
   grid.applyDockingHubs();
 
-  // 5. Academic validation
+  // 5. Academic connectivity validation
   const validation = validateFieldConnectivity(grid);
   if (!validation.isValid) {
-    // Failsafe: if an obstacle caused disconnection, revert to clear
     grid.clear();
   }
 

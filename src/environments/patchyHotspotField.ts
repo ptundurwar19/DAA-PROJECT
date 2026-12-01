@@ -18,7 +18,7 @@ export interface PatchyFieldOptions {
 }
 
 export function generatePatchyHotspotsField(options: PatchyFieldOptions): FieldGrid {
-  const { seed, patchCount = 11, customDocks } = options;
+  const { seed, patchCount = 15, customDocks } = options;
   const rng = new SeededRNG(seed);
   const grid = new FieldGrid();
 
@@ -36,17 +36,17 @@ export function generatePatchyHotspotsField(options: PatchyFieldOptions): FieldG
     }
   }
 
-  // Stamp separated crop islands (3x4 to 6x6 blocks), some severe pest hotspots
+  // Stamp separated crop plots (3x3 to 5x5 beds), majority heavy pest hotspots
   const centers: { x: number; y: number; rx: number; ry: number; hotspot: boolean }[] = [];
   let attempts = 0;
-  while (centers.length < patchCount && attempts < patchCount * 40) {
+  while (centers.length < patchCount && attempts < patchCount * 50) {
     attempts++;
-    const rx = rng.nextInt(2, 3);
-    const ry = rng.nextInt(2, 3);
+    const rx = rng.nextInt(1, 2);
+    const ry = rng.nextInt(1, 2);
     const cx = rng.nextInt(5, GRID_WIDTH - 6);
     const cy = rng.nextInt(5, GRID_HEIGHT - 6);
 
-    // Avoid overlapping docks or merging into another crop island (keep >= 2 fallow gap)
+    // Avoid overlapping docks or merging into another crop plot (keep >= 3 fallow gap)
     let nearDock = false;
     for (const h of grid.getDockHubs()) {
       if (
@@ -61,7 +61,7 @@ export function generatePatchyHotspotsField(options: PatchyFieldOptions): FieldG
 
     let overlaps = false;
     for (const c of centers) {
-      if (Math.abs(cx - c.x) <= rx + c.rx + 2 && Math.abs(cy - c.y) <= ry + c.ry + 2) {
+      if (Math.abs(cx - c.x) <= rx + c.rx + 3 && Math.abs(cy - c.y) <= ry + c.ry + 3) {
         overlaps = true;
         break;
       }

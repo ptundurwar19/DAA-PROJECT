@@ -82,9 +82,9 @@ export const App: React.FC = () => {
 
   const [topology, setTopology] = useState<TopologyType>('STRUCTURED_ORCHARD');
   const [seed, setSeed] = useState<number>(42);
-  const [sparsePylons, setSparsePylons] = useState<number>(5);
-  const [rowSpacing, setRowSpacing] = useState<number>(3);
-  const [passageFreq, setPassageFreq] = useState<number>(0.35);
+  const [sparsePylons, setSparsePylons] = useState<number>(6);
+  const [rowSpacing, setRowSpacing] = useState<number>(4);
+  const [passageFreq, setPassageFreq] = useState<number>(0.25);
 
   const [dockPreset, setDockPreset] = useState<DockLayoutPreset>('CORNERS');
   const [customDocks, setCustomDocks] = useState<DockingHubConfig[]>(() =>
@@ -173,7 +173,7 @@ export const App: React.FC = () => {
             customDocks: docks,
           });
         case 'PATCHY_HOTSPOTS':
-          return generatePatchyHotspotsField({ seed: s, patchCount: 11, customDocks: docks });
+          return generatePatchyHotspotsField({ seed: s, patchCount: 15, customDocks: docks });
         case 'TERRACED_MAZE':
           return generateTerracedMazeField({ seed: s, customDocks: docks });
         case 'SLOPED_VRA_TERRAIN':
@@ -184,7 +184,7 @@ export const App: React.FC = () => {
   );
 
   const [rawBaseGrid, setRawBaseGrid] = useState<FieldGrid>(() =>
-    generateStructuredOrchard({ seed: 42, rowSpacing: 3, passageFrequency: 0.35, barrierClusters: 2 })
+    generateStructuredOrchard({ seed: 42, rowSpacing: 4, passageFrequency: 0.25, barrierClusters: 2 })
   );
 
   const customDocksRef = useRef<DockingHubConfig[]>(customDocks);
@@ -196,11 +196,14 @@ export const App: React.FC = () => {
     if (topology === 'CUSTOM_FIELD') return;
     const docksToApply =
       dockPresetRef.current === 'CORNERS' || dockPresetRef.current === 'OPTIMIZED'
-        ? undefined
+        ? customDocksRef.current.length === 1
+          ? customDocksRef.current
+          : undefined
         : customDocksRef.current;
     let nextGrid = buildTopologyGrid(topology, seed, docksToApply);
     if (dockPresetRef.current === 'OPTIMIZED') {
-      const optHubs = optimizeDockLocationsKMedian(nextGrid);
+      const targetK = customDocksRef.current.length === 1 ? 1 : 4;
+      const optHubs = optimizeDockLocationsKMedian(nextGrid, targetK);
       nextGrid = buildTopologyGrid(topology, seed, optHubs);
       setCustomDocks(
         optHubs.map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
@@ -770,18 +773,30 @@ export const App: React.FC = () => {
 
   const handleSelectDockPreset = (preset: Exclude<DockLayoutPreset, 'CUSTOM'>) => {
     setMoveDockIndex(null);
+    const targetOptK = dockPreset === 'SINGLE_DOCK' ? 1 : customDocks.length;
     const nextHubs =
       preset === 'OPTIMIZED'
-        ? optimizeDockLocationsKMedian(preRuleGrid)
+        ? optimizeDockLocationsKMedian(preRuleGrid, targetOptK)
         : getDockPresetHubs(preset);
 
     const baseSnapshot = preRuleGrid.clone();
     setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
     setRedoStack([]);
-    const next = rawBaseGrid.clone();
-    next.setDockHubs(nextHubs);
+    const next =
+      topology === 'CUSTOM_FIELD'
+        ? (() => {
+            const c = rawBaseGrid.clone();
+            c.setDockHubs(nextHubs);
+            return c;
+          })()
+        : buildTopologyGrid(topology, seed, nextHubs);
     setRawBaseGrid(next);
     setCustomDocks(nextHubs.map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } })));
+    if (preset === 'SINGLE_DOCK') {
+      setDockAssignments([0, 0, 0, 0]);
+    } else if (dockPreset === 'SINGLE_DOCK') {
+      setDockAssignments([0, 1, 2, 3]);
+    }
     setDockPreset(preset);
     setFrameIndex(0);
     setIsPlaying(false);
@@ -883,7 +898,9 @@ export const App: React.FC = () => {
   };
 
   const handleRunComparison = async (useCpp: boolean) => {
-    const usesDefaultDocks = dockAssignments.slice(0, effectiveFleetSize).every((d, i) => d === i);
+    const usesDefaultDocks =
+      customDocks.length === 1 ||
+      dockAssignments.slice(0, effectiveFleetSize).every((d, i) => d === i);
     if (
       useCpp &&
       topology !== 'CUSTOM_FIELD' &&
@@ -894,7 +911,10 @@ export const App: React.FC = () => {
       setIsComparingCpp(true);
       try {
         const docksParam =
-          dockPreset === 'CORNERS' || dockPreset === 'MID_EDGES' || dockPreset === 'CENTRAL_CROSS'
+          dockPreset === 'CORNERS' ||
+          dockPreset === 'MID_EDGES' ||
+          dockPreset === 'CENTRAL_CROSS' ||
+          dockPreset === 'SINGLE_DOCK'
             ? dockPreset
             : customDocks
                 .map((h) => `${h.centerCoordinates.x},${h.centerCoordinates.y}`)

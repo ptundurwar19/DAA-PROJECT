@@ -60,28 +60,29 @@ export function analyzeFieldAndRecommendPlanner(
   const reasons: string[] = [];
 
   if (stats.maxElevation >= 2 && stats.avgElevation >= 0.8) {
-    fieldClassification = 'Sloped Elevation / Variable-Rate Prescription Terrain';
+    fieldClassification = 'Sloped Contour Row-Crop / Variable-Rate Terrain';
     reasons.push(
       `Terrain rises up to level ${stats.maxElevation} (${stats.maxElevation * 3}m) with ${stats.denseCanopyCells + stats.hotspotCells} heavy VRA and ${stats.lightDoseCells} light-dose cells.`
     );
-  } else if (fallowRatio >= 0.25) {
-    fieldClassification = 'Selective Spot-Spray / Pre-Treated & Patchy Plots';
+  } else if (fallowRatio >= 0.65) {
+    fieldClassification = 'Selective Spot-Spray Pest Plots';
     reasons.push(
-      `${Math.round(fallowRatio * 100)}% non-target/pre-sprayed transit separates ${stats.uncoveredCrop} active spray cells (${stats.totalSprayDemand.toFixed(1)} L prescription).`
+      `${Math.round(fallowRatio * 100)}% bare soil/tracks separate ${stats.uncoveredCrop} active spray cells (${stats.totalSprayDemand.toFixed(1)} L prescription).`
     );
   } else if (obstacleRatio >= 0.12 && stats.maxElevation >= 1) {
-    fieldClassification = 'Terraced Non-Convex Obstacle Maze';
+    fieldClassification = 'Terraced Hillside & Stone Bunds';
     reasons.push(
-      `${Math.round(obstacleRatio * 100)}% barrier/protected-plant density creates winding corridors and alcoves.`
+      `${Math.round(obstacleRatio * 100)}% stone bund/barrier density creates winding terraced alcoves.`
     );
-  } else if (obstacleRatio >= 0.14) {
-    fieldClassification = 'Structured Multi-Row Orchard / Protected Exclusion Rows';
+  } else if (obstacleRatio >= 0.10) {
+    fieldClassification = 'Orchard Blocks & Shelterbelt Windbreaks';
     reasons.push(
-      `Parallel obstacle/protected rows (${stats.protectedPlantObstacles} protected plants, ${Math.round(obstacleRatio * 100)}% barriers) require corridor-aware routing.`
+      `Structured orchard rows (${stats.protectedPlantObstacles} protected plants, ${Math.round(obstacleRatio * 100)}% tree/canopy barriers) require corridor-aware routing.`
     );
   } else {
+    fieldClassification = 'Row-Crop Commercial Farm';
     reasons.push(
-      `Low barrier density (${Math.round(obstacleRatio * 100)}%) allows long uninterrupted passes (${stats.totalSprayDemand.toFixed(1)} L total chemical).`
+      `Planted crop rows with ${Math.round(obstacleRatio * 100)}% sparse pylons allow long uninterrupted passes (${stats.totalSprayDemand.toFixed(1)} L total chemical).`
     );
   }
 

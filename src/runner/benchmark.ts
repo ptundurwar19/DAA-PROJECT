@@ -152,10 +152,10 @@ function runSuite(label: string, generator: (seed: number) => FieldGrid) {
   }
 }
 
-runSuite('OPEN_ACREAGE', (s) => generateOpenAcreage({ seed: s, sparsePylonCount: 5 }));
+runSuite('OPEN_ACREAGE', (s) => generateOpenAcreage({ seed: s, sparsePylonCount: 6 }));
 runSuite('STRUCTURED_ORCHARD', (s) =>
-  generateStructuredOrchard({ seed: s, rowSpacing: 3, passageFrequency: 0.35, barrierClusters: 2 })
+  generateStructuredOrchard({ seed: s, rowSpacing: 4, passageFrequency: 0.25, barrierClusters: 2 })
 );
-runSuite('PATCHY_HOTSPOTS', (s) => generatePatchyHotspotsField({ seed: s, patchCount: 11 }));
+runSuite('PATCHY_HOTSPOTS', (s) => generatePatchyHotspotsField({ seed: s, patchCount: 15 }));
 runSuite('TERRACED_MAZE', (s) => generateTerracedMazeField({ seed: s }));
 runSuite('SLOPED_VRA_TERRAIN', (s) => generateSlopedVraField({ seed: s }));

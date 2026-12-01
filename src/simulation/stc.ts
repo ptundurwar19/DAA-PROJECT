@@ -14,7 +14,6 @@ import {
   WindConfig,
   windMoveMultiplier,
 } from './plannerTypes';
-import { SeededRNG } from './rng';
 
 const DIRS4: readonly [number, number][] = [
   [0, -1],
@@ -297,33 +296,256 @@ function buildSimpleSerpentineSlice(
   if (useVertical) {
     const startFromRight = Math.abs(dockCenter.x - maxX) < Math.abs(dockCenter.x - minX);
     const startFromBottom = Math.abs(dockCenter.y - maxY) < Math.abs(dockCenter.y - minY);
+    let rev = startFromBottom;
     for (let step = 0; step <= maxX - minX; step++) {
       const col = startFromRight ? maxX - step : minX + step;
-      const rev = startFromBottom ? (step & 1) === 0 : (step & 1) === 1;
+      let emitted = false;
       for (let dy = 0; dy <= maxY - minY; dy++) {
         const row = rev ? maxY - dy : minY + dy;
         const idx = row * W + col;
         if (owner[idx] === uavIndex && grid.getCellByIndex(idx) === CellType.UNCOV_CROP) {
           pts.push({ x: col, y: row });
+          emitted = true;
         }
       }
+      if (emitted) rev = !rev;
     }
   } else {
     const startFromBottom = Math.abs(dockCenter.y - maxY) < Math.abs(dockCenter.y - minY);
     const startFromRight = Math.abs(dockCenter.x - maxX) < Math.abs(dockCenter.x - minX);
+    let rev = startFromRight;
     for (let step = 0; step <= maxY - minY; step++) {
       const row = startFromBottom ? maxY - step : minY + step;
-      const rev = startFromRight ? (step & 1) === 0 : (step & 1) === 1;
+      let emitted = false;
       for (let dx = 0; dx <= maxX - minX; dx++) {
         const col = rev ? maxX - dx : minX + dx;
         const idx = row * W + col;
         if (owner[idx] === uavIndex && grid.getCellByIndex(idx) === CellType.UNCOV_CROP) {
           pts.push({ x: col, y: row });
+          emitted = true;
         }
       }
+      if (emitted) rev = !rev;
     }
   }
   return pts;
+}
+
+/**
+ * Unit II Divide & Conquer Spatial Bisection:
+ * Recursively bisects the UAV sector along obstacle barriers or wide fallow roads
+ * into monotone crop-row sub-blocks, sweeps along the dominant row orientation,
+ * and merges child block endpoints to minimize inter-block deadhead distance.
+ */
+function buildDivideAndConquerRows(
+  grid: FieldGrid,
+  owner: Int8Array,
+  uavIndex: number,
+  dockCenter: Coordinates
+): Coordinates[] {
+  const W = grid.width;
+  const H = grid.height;
+
+  const sweepBlock = (
+    x0: number,
+    x1: number,
+    y0: number,
+    y1: number,
+    entryHint: Coordinates
+  ): Coordinates[] => {
+    let horizAdj = 0;
+    let vertAdj = 0;
+    let count = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const idx = y * W + x;
+        if (owner[idx] !== uavIndex || grid.getCellByIndex(idx) !== CellType.UNCOV_CROP) continue;
+        count++;
+        if (x + 1 <= x1 && owner[y * W + x + 1] === uavIndex && grid.getCell(x + 1, y) === CellType.UNCOV_CROP) horizAdj++;
+        if (y + 1 <= y1 && owner[(y + 1) * W + x] === uavIndex && grid.getCell(x, y + 1) === CellType.UNCOV_CROP) vertAdj++;
+      }
+    }
+    if (count === 0) return [];
+    const pts: Coordinates[] = [];
+    const horizontalSweep = horizAdj >= vertAdj;
+    if (horizontalSweep) {
+      const fromBottom = Math.abs(entryHint.y - y1) < Math.abs(entryHint.y - y0);
+      let rev = Math.abs(entryHint.x - x1) < Math.abs(entryHint.x - x0);
+      for (let sy = 0; sy <= y1 - y0; sy++) {
+        const y = fromBottom ? y1 - sy : y0 + sy;
+        let emitted = false;
+        for (let sx = 0; sx <= x1 - x0; sx++) {
+          const x = rev ? x1 - sx : x0 + sx;
+          const idx = y * W + x;
+          if (owner[idx] === uavIndex && grid.getCellByIndex(idx) === CellType.UNCOV_CROP) {
+            pts.push({ x, y });
+            emitted = true;
+          }
+        }
+        if (emitted) rev = !rev;
+      }
+    } else {
+      const fromRight = Math.abs(entryHint.x - x1) < Math.abs(entryHint.x - x0);
+      let rev = Math.abs(entryHint.y - y1) < Math.abs(entryHint.y - y0);
+      for (let sx = 0; sx <= x1 - x0; sx++) {
+        const x = fromRight ? x1 - sx : x0 + sx;
+        let emitted = false;
+        for (let sy = 0; sy <= y1 - y0; sy++) {
+          const y = rev ? y1 - sy : y0 + sy;
+          const idx = y * W + x;
+          if (owner[idx] === uavIndex && grid.getCellByIndex(idx) === CellType.UNCOV_CROP) {
+            pts.push({ x, y });
+            emitted = true;
+          }
+        }
+        if (emitted) rev = !rev;
+      }
+    }
+    return pts;
+  };
+
+  const recurse = (
+    x0: number,
+    x1: number,
+    y0: number,
+    y1: number,
+    entryHint: Coordinates,
+    depth: number
+  ): Coordinates[] => {
+    let minX = x1, maxX = x0, minY = y1, maxY = y0;
+    let cropCount = 0;
+    let obsCount = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const idx = y * W + x;
+        if (owner[idx] === uavIndex) {
+          const c = grid.getCellByIndex(idx);
+          if (c === CellType.OBSTACLE) obsCount++;
+          else if (c === CellType.UNCOV_CROP) {
+            cropCount++;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+    }
+    if (cropCount === 0) return [];
+
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    // Divide only if there are internal obstacles or a clear fallow split & enough size
+    if (depth >= 4 || (obsCount === 0 && bw * bh <= 144) || (bw < 6 && bh < 6)) {
+      return sweepBlock(minX, maxX, minY, maxY, entryHint);
+    }
+
+    // Look for the cleanest split coordinate along X or Y (favoring obstacle columns/rows or balanced halves)
+    let splitVertical = bw >= bh;
+    let splitPos = splitVertical ? (minX + maxX) >> 1 : (minY + maxY) >> 1;
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    for (let cx = minX + 2; cx <= maxX - 2; cx++) {
+      let obsCol = 0;
+      let cropCol = 0;
+      for (let y = minY; y <= maxY; y++) {
+        const c = grid.getCell(cx, y);
+        if (c === CellType.OBSTACLE) obsCol++;
+        else if (c === CellType.UNCOV_CROP && owner[y * W + cx] === uavIndex) cropCol++;
+      }
+      if (obsCol > 0 || cropCol === 0) {
+        const bal = Math.abs((cx - minX) - (maxX - cx));
+        const sc = bal - obsCol * 6 - (cropCol === 0 ? 4 : 0);
+        if (sc < bestScore) {
+          bestScore = sc;
+          splitVertical = true;
+          splitPos = cx;
+        }
+      }
+    }
+    for (let cy = minY + 2; cy <= maxY - 2; cy++) {
+      let obsRow = 0;
+      let cropRow = 0;
+      for (let x = minX; x <= maxX; x++) {
+        const c = grid.getCell(x, cy);
+        if (c === CellType.OBSTACLE) obsRow++;
+        else if (c === CellType.UNCOV_CROP && owner[cy * W + x] === uavIndex) cropRow++;
+      }
+      if (obsRow > 0 || cropRow === 0) {
+        const bal = Math.abs((cy - minY) - (maxY - cy));
+        const sc = bal - obsRow * 6 - (cropRow === 0 ? 4 : 0);
+        if (sc < bestScore) {
+          bestScore = sc;
+          splitVertical = false;
+          splitPos = cy;
+        }
+      }
+    }
+
+    if (bestScore === Number.POSITIVE_INFINITY && obsCount === 0) {
+      return sweepBlock(minX, maxX, minY, maxY, entryHint);
+    }
+
+    const leftBox = splitVertical
+      ? [minX, splitPos, minY, maxY]
+      : [minX, maxX, minY, splitPos];
+    const rightBox = splitVertical
+      ? [splitPos + 1, maxX, minY, maxY]
+      : [minX, maxX, splitPos + 1, maxY];
+
+    const lMidX = (leftBox[0] + leftBox[1]) * 0.5;
+    const lMidY = (leftBox[2] + leftBox[3]) * 0.5;
+    const rMidX = (rightBox[0] + rightBox[1]) * 0.5;
+    const rMidY = (rightBox[2] + rightBox[3]) * 0.5;
+    const leftFirst =
+      Math.abs(lMidX - entryHint.x) + Math.abs(lMidY - entryHint.y) <=
+      Math.abs(rMidX - entryHint.x) + Math.abs(rMidY - entryHint.y);
+
+    const firstBox = leftFirst ? leftBox : rightBox;
+    const secondBox = leftFirst ? rightBox : leftBox;
+    const p1 = recurse(firstBox[0], firstBox[1], firstBox[2], firstBox[3], entryHint, depth + 1);
+    const nextHint = p1.length > 0 ? p1[p1.length - 1] : entryHint;
+    const p2 = recurse(secondBox[0], secondBox[1], secondBox[2], secondBox[3], nextHint, depth + 1);
+    if (p1.length === 0) return p2;
+    if (p2.length === 0) return p1;
+    const tail = p1[p1.length - 1];
+    const dFwd = Math.abs(p2[0].x - tail.x) + Math.abs(p2[0].y - tail.y);
+    const dRev = Math.abs(p2[p2.length - 1].x - tail.x) + Math.abs(p2[p2.length - 1].y - tail.y);
+    if (dRev < dFwd) p2.reverse();
+    return [...p1, ...p2];
+  };
+
+  return recurse(0, W - 1, 0, H - 1, dockCenter, 0);
+}
+
+function hasClearLPath(grid: FieldGrid, a: Coordinates, b: Coordinates): boolean {
+  const stepCheck = (p1: Coordinates, p2: Coordinates, horizFirst: boolean): boolean => {
+    let x = p1.x;
+    let y = p1.y;
+    const dx = Math.sign(p2.x - p1.x);
+    const dy = Math.sign(p2.y - p1.y);
+    if (horizFirst) {
+      while (x !== p2.x) {
+        x += dx;
+        if (!grid.isTraversable(x, y)) return false;
+      }
+      while (y !== p2.y) {
+        y += dy;
+        if (!grid.isTraversable(x, y)) return false;
+      }
+    } else {
+      while (y !== p2.y) {
+        y += dy;
+        if (!grid.isTraversable(x, y)) return false;
+      }
+      while (x !== p2.x) {
+        x += dx;
+        if (!grid.isTraversable(x, y)) return false;
+      }
+    }
+    return true;
+  };
+  return stepCheck(a, b, true) || stepCheck(a, b, false);
 }
 
 function estimateCompactTourScore(
@@ -349,7 +571,8 @@ function estimateCompactTourScore(
     } else if (manh === 2 && pts[i].y === pts[i - 1].y && !grid.isTraversable((pts[i].x + pts[i - 1].x) >> 1, pts[i].y)) {
       wallPen = 6;
     } else if (manh > 2) {
-      wallPen = (manh - 1) * 1.8;
+      const blocked = manh <= 14 && !hasClearLPath(grid, pts[i - 1], pts[i]);
+      wallPen = (manh - 1) * 1.8 + (blocked ? 8.5 : 0);
     }
     score +=
       manh * windMoveMultiplier(nh as 0 | 1 | 2 | 3, windConfig) +
@@ -373,6 +596,7 @@ export function buildAdaptiveBoustrophedonTour(
   windConfig: WindConfig = DEFAULT_WIND_CONFIG
 ): Coordinates[] {
   const candidates = [
+    buildDivideAndConquerRows(grid, owner, uavIndex, dockCenter),
     buildBCDDecomposition(grid, owner, uavIndex, dockCenter, true),
     buildBCDDecomposition(grid, owner, uavIndex, dockCenter, false),
     buildSimpleSerpentineSlice(grid, owner, uavIndex, dockCenter, true),
@@ -776,42 +1000,108 @@ function buildGabrielyRimonMSTTour(
       hasRem = true;
     }
   }
+  let remV = 0;
+  let remH = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = y * W + x;
+      if (remOwner[idx] !== uavIndex) continue;
+      if (y + 1 < H && remOwner[(y + 1) * W + x] === uavIndex) remV++;
+      if (x + 1 < W && remOwner[y * W + (x + 1)] === uavIndex) remH++;
+    }
+  }
   const remTour = hasRem
-    ? buildBCDDecomposition(grid, remOwner, uavIndex, dockCenter, crossHorizontal)
+    ? buildBCDDecomposition(grid, remOwner, uavIndex, dockCenter, remV >= remH ? true : crossHorizontal)
     : [];
 
-  // Chain STC loops + remainder tour from nearest to dockCenter
-  const chunks: Coordinates[][] = [...stcLoops];
-  if (remTour.length > 0) chunks.push(remTour);
+  // Chain STC loops (rotating closed Hamiltonian cycles to nearest entry point!) + remainder tour
+  const chunks: { pts: Coordinates[]; isCycle: boolean }[] = stcLoops.map((l) => ({
+    pts: l,
+    isCycle: l.length >= 4 && Math.abs(l[0].x - l[l.length - 1].x) + Math.abs(l[0].y - l[l.length - 1].y) === 1,
+  }));
+  if (remTour.length > 0) chunks.push({ pts: remTour, isCycle: false });
   if (chunks.length === 0) return [];
 
   const usedChunk = new Uint8Array(chunks.length);
   const finalTour: Coordinates[] = [];
   let cur: Coordinates = { ...dockCenter };
+  const bfsVis = new Uint8Array(TOTAL_CELLS);
+  const bfsDist = new Int16Array(TOTAL_CELLS);
+  const bfsQ = new Int16Array(TOTAL_CELLS * 2);
 
   for (let step = 0; step < chunks.length; step++) {
+    // Exact BFS distance from cur to pick genuinely closest obstacle-aware chunk & cycle shift
+    bfsVis.fill(0);
+    bfsDist.fill(10000);
+    let bh = 0;
+    let bt = 0;
+    const cIdx0 = cur.y * W + cur.x;
+    bfsVis[cIdx0] = 1;
+    bfsDist[cIdx0] = 0;
+    bfsQ[bt++] = cur.x;
+    bfsQ[bt++] = cur.y;
+    while (bh < bt) {
+      const qx = bfsQ[bh++];
+      const qy = bfsQ[bh++];
+      const nd = bfsDist[qy * W + qx] + 1;
+      for (const [dx, dy] of DIRS4) {
+        const nx = qx + dx;
+        const ny = qy + dy;
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+          const nIdx = ny * W + nx;
+          if (bfsVis[nIdx] === 0 && grid.isTraversable(nx, ny)) {
+            bfsVis[nIdx] = 1;
+            bfsDist[nIdx] = nd;
+            bfsQ[bt++] = nx;
+            bfsQ[bt++] = ny;
+          }
+        }
+      }
+    }
+
     let bestC = -1;
     let bestRev = false;
+    let bestShift = 0;
     let bestD = Number.POSITIVE_INFINITY;
     for (let i = 0; i < chunks.length; i++) {
       if (usedChunk[i]) continue;
-      const c = chunks[i];
-      const ds = Math.abs(c[0].x - cur.x) + Math.abs(c[0].y - cur.y);
-      const de = Math.abs(c[c.length - 1].x - cur.x) + Math.abs(c[c.length - 1].y - cur.y);
-      if (ds < bestD) {
-        bestD = ds;
-        bestC = i;
-        bestRev = false;
-      }
-      if (de < bestD) {
-        bestD = de;
-        bestC = i;
-        bestRev = true;
+      const c = chunks[i].pts;
+      if (chunks[i].isCycle) {
+        for (let k = 0; k < c.length; k++) {
+          const d = bfsDist[c[k].y * W + c[k].x];
+          if (d < bestD) {
+            bestD = d;
+            bestC = i;
+            bestShift = k;
+            bestRev = false;
+          }
+        }
+      } else {
+        const ds = bfsDist[c[0].y * W + c[0].x];
+        const de = bfsDist[c[c.length - 1].y * W + c[c.length - 1].x];
+        if (ds < bestD) {
+          bestD = ds;
+          bestC = i;
+          bestShift = 0;
+          bestRev = false;
+        }
+        if (de < bestD) {
+          bestD = de;
+          bestC = i;
+          bestShift = 0;
+          bestRev = true;
+        }
       }
     }
     if (bestC === -1) break;
     usedChunk[bestC] = 1;
-    const chosen = bestRev ? [...chunks[bestC]].reverse() : chunks[bestC];
+    const raw = chunks[bestC].pts;
+    let chosen: Coordinates[];
+    if (chunks[bestC].isCycle && bestShift > 0) {
+      chosen = [...raw.slice(bestShift), ...raw.slice(0, bestShift)];
+    } else {
+      chosen = bestRev ? [...raw].reverse() : raw;
+    }
     for (const p of chosen) finalTour.push(p);
     cur = finalTour[finalTour.length - 1];
   }
@@ -835,51 +1125,60 @@ export function buildSTCSectorWaypoints(
   const strips = extractStrips(grid, owner, uavIndex, windConfig);
   if (strips.length === 0) return [];
 
-  const used = new Uint8Array(strips.length);
-  const stripWaypoints: Coordinates[] = [];
+  const buildNearestChain = (startOutward: boolean): Coordinates[] => {
+    const used = new Uint8Array(strips.length);
+    const pts: Coordinates[] = [];
 
-  // Outward-Inward Chaining: start far so heavy full tank works inward toward dock as it empties
-  let firstIdx = 0;
-  let firstReverse = false;
-  let maxDistFromDock = -1;
-  for (let i = 0; i < strips.length; i++) {
-    const s = strips[i];
-    const dStart = Math.abs(s.start.x - dockCenter.x) + Math.abs(s.start.y - dockCenter.y);
-    const dEnd = Math.abs(s.end.x - dockCenter.x) + Math.abs(s.end.y - dockCenter.y);
-    if (dStart > maxDistFromDock) {
-      maxDistFromDock = dStart;
-      firstIdx = i;
-      firstReverse = false;
+    let firstIdx = 0;
+    let firstReverse = false;
+    let bestSeedMetric = startOutward ? -1 : Number.POSITIVE_INFINITY;
+    for (let i = 0; i < strips.length; i++) {
+      const s = strips[i];
+      const dStart = Math.abs(s.start.x - dockCenter.x) + Math.abs(s.start.y - dockCenter.y);
+      const dEnd = Math.abs(s.end.x - dockCenter.x) + Math.abs(s.end.y - dockCenter.y);
+      if (startOutward) {
+        if (dStart > bestSeedMetric) {
+          bestSeedMetric = dStart;
+          firstIdx = i;
+          firstReverse = false;
+        }
+        if (dEnd > bestSeedMetric) {
+          bestSeedMetric = dEnd;
+          firstIdx = i;
+          firstReverse = true;
+        }
+      } else {
+        const prioBonus = s.prioritySum > s.cells.length ? 2.5 : 0;
+        if (dStart - prioBonus < bestSeedMetric) {
+          bestSeedMetric = dStart - prioBonus;
+          firstIdx = i;
+          firstReverse = false;
+        }
+        if (dEnd - prioBonus < bestSeedMetric) {
+          bestSeedMetric = dEnd - prioBonus;
+          firstIdx = i;
+          firstReverse = true;
+        }
+      }
     }
-    if (dEnd > maxDistFromDock) {
-      maxDistFromDock = dEnd;
-      firstIdx = i;
-      firstReverse = true;
+
+    used[firstIdx] = 1;
+    const firstOrdered = firstReverse ? [...strips[firstIdx].cells].reverse() : strips[firstIdx].cells;
+    for (const c of firstOrdered) pts.push(c);
+    let curPos = firstOrdered[firstOrdered.length - 1];
+
+    const endpointLookup = new Map<number, { stripIdx: number; reverse: boolean }[]>();
+    for (let i = 0; i < strips.length; i++) {
+      const sIdx = grid.getIndex(strips[i].start.x, strips[i].start.y);
+      const eIdx = grid.getIndex(strips[i].end.x, strips[i].end.y);
+      if (!endpointLookup.has(sIdx)) endpointLookup.set(sIdx, []);
+      endpointLookup.get(sIdx)!.push({ stripIdx: i, reverse: false });
+      if (!endpointLookup.has(eIdx)) endpointLookup.set(eIdx, []);
+      endpointLookup.get(eIdx)!.push({ stripIdx: i, reverse: true });
     }
-  }
 
-  used[firstIdx] = 1;
-  const firstOrdered = firstReverse ? [...strips[firstIdx].cells].reverse() : strips[firstIdx].cells;
-  for (const c of firstOrdered) stripWaypoints.push(c);
-  let curPos = firstOrdered[firstOrdered.length - 1];
-
-  const endpointLookup = new Map<number, { stripIdx: number; reverse: boolean }[]>();
-  for (let i = 0; i < strips.length; i++) {
-    const sIdx = grid.getIndex(strips[i].start.x, strips[i].start.y);
-    const eIdx = grid.getIndex(strips[i].end.x, strips[i].end.y);
-    if (!endpointLookup.has(sIdx)) endpointLookup.set(sIdx, []);
-    endpointLookup.get(sIdx)!.push({ stripIdx: i, reverse: false });
-    if (!endpointLookup.has(eIdx)) endpointLookup.set(eIdx, []);
-    endpointLookup.get(eIdx)!.push({ stripIdx: i, reverse: true });
-  }
-
-  const bfsVisited = new Uint8Array(TOTAL_CELLS);
-  const bfsQueue = new Int16Array(TOTAL_CELLS * 2);
-
-  for (let step = 1; step < strips.length; step++) {
-    let bestIdx = -1;
-    let bestReverse = false;
-    let bestScore = Number.POSITIVE_INFINITY;
+    const bfsVisited = new Uint8Array(TOTAL_CELLS);
+    const bfsQueue = new Int16Array(TOTAL_CELLS * 2);
 
     const has2StepTraversable = (a: Coordinates, b: Coordinates): boolean => {
       const d = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
@@ -890,82 +1189,102 @@ export function buildSTCSectorWaypoints(
       return grid.isTraversable(a.x, b.y) || grid.isTraversable(b.x, a.y);
     };
 
-    for (let i = 0; i < strips.length; i++) {
-      if (used[i]) continue;
-      const s = strips[i];
-      const dStart = Math.abs(s.start.x - curPos.x) + Math.abs(s.start.y - curPos.y);
-      const dEnd = Math.abs(s.end.x - curPos.x) + Math.abs(s.end.y - curPos.y);
-      const penStart = has2StepTraversable(curPos, s.start) ? dStart : dStart + 4;
-      const penEnd = has2StepTraversable(curPos, s.end) ? dEnd : dEnd + 4;
-      if (penStart < bestScore) {
-        bestScore = penStart;
-        bestIdx = i;
-        bestReverse = false;
-      }
-      if (penEnd < bestScore) {
-        bestScore = penEnd;
-        bestIdx = i;
-        bestReverse = true;
-      }
-    }
+    for (let step = 1; step < strips.length; step++) {
+      let bestIdx = -1;
+      let bestReverse = false;
+      let bestScore = Number.POSITIVE_INFINITY;
 
-    if (bestScore > 2) {
-      bfsVisited.fill(0);
-      let head = 0;
-      let tail = 0;
-      bfsVisited[grid.getIndex(curPos.x, curPos.y)] = 1;
-      bfsQueue[tail++] = curPos.x;
-      bfsQueue[tail++] = curPos.y;
-      let foundBFS = false;
-
-      while (head < tail && !foundBFS) {
-        const cx = bfsQueue[head++];
-        const cy = bfsQueue[head++];
-        const candidates = endpointLookup.get(cy * W + cx);
-        if (candidates) {
-          for (const cand of candidates) {
-            if (!used[cand.stripIdx]) {
-              bestIdx = cand.stripIdx;
-              bestReverse = cand.reverse;
-              foundBFS = true;
-              break;
-            }
-          }
-          if (foundBFS) break;
+      for (let i = 0; i < strips.length; i++) {
+        if (used[i]) continue;
+        const s = strips[i];
+        const dStart = Math.abs(s.start.x - curPos.x) + Math.abs(s.start.y - curPos.y);
+        const dEnd = Math.abs(s.end.x - curPos.x) + Math.abs(s.end.y - curPos.y);
+        const penStart = dStart <= 2
+          ? (has2StepTraversable(curPos, s.start) ? dStart : dStart + 4)
+          : (dStart <= 12 && hasClearLPath(grid, curPos, s.start) ? dStart : dStart + 8);
+        const penEnd = dEnd <= 2
+          ? (has2StepTraversable(curPos, s.end) ? dEnd : dEnd + 4)
+          : (dEnd <= 12 && hasClearLPath(grid, curPos, s.end) ? dEnd : dEnd + 8);
+        if (penStart < bestScore) {
+          bestScore = penStart;
+          bestIdx = i;
+          bestReverse = false;
         }
-
-        for (const [dx, dy] of DIRS4) {
-          const nx = cx + dx;
-          const ny = cy + dy;
-          if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
-            const nIdx = ny * W + nx;
-            if (bfsVisited[nIdx] === 0 && grid.isTraversable(nx, ny)) {
-              bfsVisited[nIdx] = 1;
-              bfsQueue[tail++] = nx;
-              bfsQueue[tail++] = ny;
-            }
-          }
+        if (penEnd < bestScore) {
+          bestScore = penEnd;
+          bestIdx = i;
+          bestReverse = true;
         }
       }
+
+      if (bestScore > 2) {
+        bfsVisited.fill(0);
+        let head = 0;
+        let tail = 0;
+        bfsVisited[grid.getIndex(curPos.x, curPos.y)] = 1;
+        bfsQueue[tail++] = curPos.x;
+        bfsQueue[tail++] = curPos.y;
+        let foundBFS = false;
+
+        while (head < tail && !foundBFS) {
+          const cx = bfsQueue[head++];
+          const cy = bfsQueue[head++];
+          const candidates = endpointLookup.get(cy * W + cx);
+          if (candidates) {
+            for (const cand of candidates) {
+              if (!used[cand.stripIdx]) {
+                bestIdx = cand.stripIdx;
+                bestReverse = cand.reverse;
+                foundBFS = true;
+                break;
+              }
+            }
+            if (foundBFS) break;
+          }
+
+          for (const [dx, dy] of DIRS4) {
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+              const nIdx = ny * W + nx;
+              if (bfsVisited[nIdx] === 0 && grid.isTraversable(nx, ny)) {
+                bfsVisited[nIdx] = 1;
+                bfsQueue[tail++] = nx;
+                bfsQueue[tail++] = ny;
+              }
+            }
+          }
+        }
+      }
+
+      if (bestIdx === -1) break;
+      used[bestIdx] = 1;
+      const chosen = strips[bestIdx];
+      const ordered = bestReverse ? [...chosen.cells].reverse() : chosen.cells;
+      for (const c of ordered) pts.push(c);
+      curPos = ordered[ordered.length - 1];
     }
+    return pts;
+  };
 
-    if (bestIdx === -1) break;
-    used[bestIdx] = 1;
-    const chosen = strips[bestIdx];
-    const ordered = bestReverse ? [...chosen.cells].reverse() : chosen.cells;
-    for (const c of ordered) stripWaypoints.push(c);
-    curPos = ordered[ordered.length - 1];
+  // Compare Nearest-Dock Orchard Chain, Outward-Inward Chain, and 2x2 Mega-Cell Prim's MST-STC
+  const candidates = [
+    buildNearestChain(false),
+    buildNearestChain(true),
+    buildGabrielyRimonMSTTour(grid, owner, uavIndex, dockCenter, windConfig),
+  ].filter((c) => c.length > 0 && c.length === strips.reduce((s, st) => s + st.cells.length, 0));
+
+  if (candidates.length === 0) return buildNearestChain(false);
+  let bestTour = candidates[0];
+  let bestScore = estimateCompactTourScore(grid, bestTour, dockCenter, windConfig);
+  for (let i = 1; i < candidates.length; i++) {
+    const sc = estimateCompactTourScore(grid, candidates[i], dockCenter, windConfig);
+    if (sc < bestScore) {
+      bestScore = sc;
+      bestTour = candidates[i];
+    }
   }
-
-  // Also generate Gabriely & Rimon MST-STC tour and pick lower true physics-proxy cost
-  const mstTour = buildGabrielyRimonMSTTour(grid, owner, uavIndex, dockCenter, windConfig);
-  if (mstTour.length === stripWaypoints.length && mstTour.length > 0) {
-    const mstScore = estimateCompactTourScore(grid, mstTour, dockCenter, windConfig);
-    const stripScore = estimateCompactTourScore(grid, stripWaypoints, dockCenter, windConfig);
-    if (mstScore < stripScore) return mstTour;
-  }
-
-  return stripWaypoints;
+  return bestTour;
 }
 
 /**
@@ -1063,97 +1382,89 @@ export function buildSA2OptVRATour(
     }
   }
 
+  const collectIsoContourStrips = (): CropStrip[] => {
+    const taken = new Uint8Array(TOTAL_CELLS);
+    const res: CropStrip[] = [];
+    const pushIso = (cells: Coordinates[]) => {
+      let elevSum = 0;
+      let demandSum = 0;
+      let prioritySum = 0;
+      for (const c of cells) {
+        const idx = grid.getIndex(c.x, c.y);
+        taken[idx] = 1;
+        elevSum += grid.getElevationByIndex(idx);
+        demandSum += Math.max(1, grid.getDemandByIndex(idx));
+        prioritySum += grid.getPriorityByIndex(idx);
+      }
+      res.push({
+        cells,
+        start: cells[0],
+        end: cells[cells.length - 1],
+        avgElev: elevSum / cells.length,
+        demandSum,
+        prioritySum,
+      });
+    };
+
+    for (let elev = maxElev; elev >= 0; elev--) {
+      let donePass = false;
+      while (!donePass) {
+        let bestRun: Coordinates[] = [];
+        for (let y = 0; y < H; y++) {
+          let x = 0;
+          while (x < W) {
+            const idx = y * W + x;
+            if (!taken[idx] && owner[idx] === uavIndex && grid.getCellByIndex(idx) === CellType.UNCOV_CROP && grid.getElevationByIndex(idx) === elev) {
+              const run: Coordinates[] = [];
+              while (x < W && !taken[y * W + x] && owner[y * W + x] === uavIndex && grid.getCellByIndex(y * W + x) === CellType.UNCOV_CROP && grid.getElevationByIndex(y * W + x) === elev) {
+                run.push({ x, y });
+                x++;
+              }
+              if (run.length > bestRun.length) bestRun = run;
+            } else {
+              x++;
+            }
+          }
+        }
+        for (let x = 0; x < W; x++) {
+          let y = 0;
+          while (y < H) {
+            const idx = y * W + x;
+            if (!taken[idx] && owner[idx] === uavIndex && grid.getCellByIndex(idx) === CellType.UNCOV_CROP && grid.getElevationByIndex(idx) === elev) {
+              const run: Coordinates[] = [];
+              while (y < H && !taken[y * W + x] && owner[y * W + x] === uavIndex && grid.getCellByIndex(y * W + x) === CellType.UNCOV_CROP && grid.getElevationByIndex(y * W + x) === elev) {
+                run.push({ x, y });
+                y++;
+              }
+              if (run.length > bestRun.length) bestRun = run;
+            } else {
+              y++;
+            }
+          }
+        }
+        if (bestRun.length === 0) {
+          donePass = true;
+        } else {
+          pushIso(bestRun);
+        }
+      }
+    }
+    return res;
+  };
+
   const vertStrips = collectStrips(true);
   const horizStrips = collectStrips(false);
   if (vertStrips.length === 0) return [];
-
-  // Score which strip decomposition minimizes intra-strip climb + wind + breaks
-  const scoreAxis = (arr: CropStrip[]): number => {
-    let climb = 0;
-    for (const s of arr) {
-      for (let i = 1; i < s.cells.length; i++) {
-        const dz =
-          grid.getElevation(s.cells[i].x, s.cells[i].y) -
-          grid.getElevation(s.cells[i - 1].x, s.cells[i - 1].y);
-        if (dz > 0) climb += dz * energyConfig.slopeClimbEnergy;
-      }
-    }
-    return climb + arr.length * energyConfig.turnEnergy * 1.4;
-  };
-
-  const strips = scoreAxis(vertStrips) <= scoreAxis(horizStrips) ? vertStrips : horizStrips;
-  if (strips.length === 1) return strips[0].cells;
-
-  const vertPts = buildAdaptiveBoustrophedonTour(grid, owner, uavIndex, dockCenter, windConfig);
-  if (vertPts.length === 0) return [];
-
-  const N = strips.length;
-  const order: number[] = [];
-  const rev: boolean[] = [];
-  const used = new Uint8Array(N);
-
-  // Start at low-elevation dock-adjacent strip so heavy full tank stays at low altitude first,
-  // or climb when tank lightens!
-  let firstIdx = 0;
-  let firstRev = false;
-  let bestStart = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < N; i++) {
-    const s = strips[i];
-    const dS = Math.abs(s.start.x - dockCenter.x) + Math.abs(s.start.y - dockCenter.y);
-    const dE = Math.abs(s.end.x - dockCenter.x) + Math.abs(s.end.y - dockCenter.y);
-    const ePen = s.avgElev * energyConfig.slopeClimbEnergy * 2.0 - (s.demandSum > s.cells.length ? 2.5 : 0);
-    if (dS + ePen < bestStart) {
-      bestStart = dS + ePen;
-      firstIdx = i;
-      firstRev = false;
-    }
-    if (dE + ePen < bestStart) {
-      bestStart = dE + ePen;
-      firstIdx = i;
-      firstRev = true;
-    }
-  }
-  used[firstIdx] = 1;
-  order.push(firstIdx);
-  rev.push(firstRev);
-  let curPt = firstRev ? strips[firstIdx].start : strips[firstIdx].end;
-
-  for (let step = 1; step < N; step++) {
-    let bestI = -1;
-    let bestRev = false;
-    let bestScore = Number.POSITIVE_INFINITY;
-    const curE = grid.getElevation(curPt.x, curPt.y);
-    for (let i = 0; i < N; i++) {
-      if (used[i]) continue;
-      const s = strips[i];
-      const dS = Math.abs(s.start.x - curPt.x) + Math.abs(s.start.y - curPt.y);
-      const dE = Math.abs(s.end.x - curPt.x) + Math.abs(s.end.y - curPt.y);
-      const climbS = Math.max(0, grid.getElevation(s.start.x, s.start.y) - curE) * energyConfig.slopeClimbEnergy * 1.8;
-      const climbE = Math.max(0, grid.getElevation(s.end.x, s.end.y) - curE) * energyConfig.slopeClimbEnergy * 1.8;
-      if (dS + climbS < bestScore) {
-        bestScore = dS + climbS;
-        bestI = i;
-        bestRev = false;
-      }
-      if (dE + climbE < bestScore) {
-        bestScore = dE + climbE;
-        bestI = i;
-        bestRev = true;
-      }
-    }
-    if (bestI === -1) break;
-    used[bestI] = 1;
-    order.push(bestI);
-    rev.push(bestRev);
-    curPt = bestRev ? strips[bestI].start : strips[bestI].end;
-  }
+  const contourStrips = maxElev >= 2 ? collectIsoContourStrips() : [];
 
   const evalPointSeq = (pts: Coordinates[]): number => {
     let cost = 0;
     let prev = dockCenter;
-    let prevH = 1;
+    let prevH = [1, 2, 0, 3][uavIndex] ?? 1;
     let tank = energyConfig.tankCapacity;
     const maxT = Math.max(1, energyConfig.tankCapacity);
+    const maxBat = Math.max(20, energyConfig.batteryCapacity * 0.82);
+    let bat = maxBat;
     for (const p of pts) {
       const dist = Math.abs(p.x - prev.x) + Math.abs(p.y - prev.y);
       const dx = Math.sign(p.x - prev.x);
@@ -1167,101 +1478,295 @@ export function buildSA2OptVRATour(
         0.35 * energyConfig.moveEnergy,
         energyConfig.moveEnergy * windMoveMultiplier(nh, windConfig) + slope
       );
-      cost += dist * (flight * (1 + energyConfig.payloadWeightFactor * tankRatio)) + turns * energyConfig.turnEnergy;
+      let jumpPen = 0;
+      if (dist === 2) {
+        if (p.x === prev.x && !grid.isTraversable(p.x, (p.y + prev.y) >> 1)) jumpPen = 4.5;
+        else if (p.y === prev.y && !grid.isTraversable((p.x + prev.x) >> 1, p.y)) jumpPen = 4.5;
+      } else if (dist > 2) {
+        const blocked = dist <= 16 && !hasClearLPath(grid, prev, p);
+        jumpPen = (dist - 1) * energyConfig.moveEnergy * 0.5 + energyConfig.turnEnergy * 1.4 + (blocked ? 7.5 : 0);
+      }
+      const stepCost = dist * (flight * (1 + energyConfig.payloadWeightFactor * tankRatio)) + turns * energyConfig.turnEnergy + jumpPen;
+      cost += stepCost;
       const idx = grid.getIndex(p.x, p.y);
-      tank -= Math.max(0.5, grid.getDosageByIndex(idx));
-      if (tank <= 0) tank = maxT;
+      const dos = Math.max(0.5, grid.getDosageByIndex(idx));
+      tank -= dos;
+      bat -= stepCost + dos * 0.25;
+      if (tank <= 0 || bat <= (Math.abs(p.x - dockCenter.x) + Math.abs(p.y - dockCenter.y)) * energyConfig.moveEnergy) {
+        cost += (Math.abs(p.x - dockCenter.x) + Math.abs(p.y - dockCenter.y)) * energyConfig.moveEnergy * 1.4;
+        tank = maxT;
+        bat = maxBat;
+      }
       prev = p;
       prevH = nh;
     }
     return cost;
   };
 
-  const evalTour = (ord: number[], rv: boolean[]): number => {
-    const pts: Coordinates[] = [];
-    for (let k = 0; k < ord.length; k++) {
-      const cells = strips[ord[k]].cells;
-      if (rv[k]) {
-        for (let idx = cells.length - 1; idx >= 0; idx--) pts.push(cells[idx]);
-      } else {
-        for (let idx = 0; idx < cells.length; idx++) pts.push(cells[idx]);
+  // Unit IV/V/VI TSP 2-Approximation + 2-Opt solver parameterized over a strip decomposition
+  const solveStrips = (strips: CropStrip[]): { pts: Coordinates[]; cost: number } => {
+    if (strips.length === 0) return { pts: [], cost: Number.POSITIVE_INFINITY };
+    if (strips.length === 1) return { pts: strips[0].cells, cost: evalPointSeq(strips[0].cells) };
+    const N = strips.length;
+
+    const stripDist = (i: number, j: number): number => {
+      const a = strips[i];
+      const b = strips[j];
+      const ptsA = [a.start, a.end];
+      const ptsB = [b.start, b.end];
+      let best = Number.POSITIVE_INFINITY;
+      for (const pa of ptsA) {
+        for (const pb of ptsB) {
+          const d = Math.abs(pa.x - pb.x) + Math.abs(pa.y - pb.y);
+          const dz = Math.abs(grid.getElevation(pa.x, pa.y) - grid.getElevation(pb.x, pb.y));
+          const obsPen = d > 2 && d <= 12 && !hasClearLPath(grid, pa, pb) ? 6.0 : 0;
+          const sc = d + dz * energyConfig.slopeClimbEnergy * 2.5 + obsPen;
+          if (sc < best) best = sc;
+        }
+      }
+      return best;
+    };
+
+    let rootIdx = 0;
+    let bestRootScore = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < N; i++) {
+      const s = strips[i];
+      const dDock = Math.min(
+        Math.abs(s.start.x - dockCenter.x) + Math.abs(s.start.y - dockCenter.y),
+        Math.abs(s.end.x - dockCenter.x) + Math.abs(s.end.y - dockCenter.y)
+      );
+      const sc = dDock + s.avgElev * energyConfig.slopeClimbEnergy * 1.6 - (s.demandSum > s.cells.length ? 2.0 : 0);
+      if (sc < bestRootScore) {
+        bestRootScore = sc;
+        rootIdx = i;
       }
     }
-    return evalPointSeq(pts);
+
+    const inMST = new Uint8Array(N);
+    const multiAdj: number[][] = Array.from({ length: N }, () => []);
+    inMST[rootIdx] = 1;
+    for (let step = 1; step < N; step++) {
+      let bu = -1;
+      let bv = -1;
+      let bw = Number.POSITIVE_INFINITY;
+      for (let u = 0; u < N; u++) {
+        if (!inMST[u]) continue;
+        for (let v = 0; v < N; v++) {
+          if (inMST[v]) continue;
+          const w = stripDist(u, v);
+          if (w < bw) {
+            bw = w;
+            bu = u;
+            bv = v;
+          }
+        }
+      }
+      if (bv === -1) break;
+      inMST[bv] = 1;
+      multiAdj[bu].push(bv);
+      multiAdj[bv].push(bu);
+    }
+
+    const oddNodes: number[] = [];
+    for (let i = 0; i < N; i++) {
+      if ((multiAdj[i].length & 1) === 1) oddNodes.push(i);
+    }
+    const matched = new Uint8Array(N);
+    for (let idx = 0; idx < oddNodes.length; idx++) {
+      const u = oddNodes[idx];
+      if (matched[u]) continue;
+      let bestV = -1;
+      let bestW = Number.POSITIVE_INFINITY;
+      for (let jdx = idx + 1; jdx < oddNodes.length; jdx++) {
+        const v = oddNodes[jdx];
+        if (matched[v]) continue;
+        const w = stripDist(u, v);
+        if (w < bestW) {
+          bestW = w;
+          bestV = v;
+        }
+      }
+      if (bestV !== -1) {
+        matched[u] = 1;
+        matched[bestV] = 1;
+        multiAdj[u].push(bestV);
+        multiAdj[bestV].push(u);
+      }
+    }
+
+    const seen = new Uint8Array(N);
+    const order: number[] = [];
+    const dfs: number[] = [rootIdx];
+    while (dfs.length > 0) {
+      const u = dfs.pop()!;
+      if (seen[u]) continue;
+      seen[u] = 1;
+      order.push(u);
+      const nbrs = [...multiAdj[u]].sort((a, b) => stripDist(u, b) - stripDist(u, a));
+      for (const v of nbrs) {
+        if (!seen[v]) dfs.push(v);
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      if (!seen[i]) order.push(i);
+    }
+
+    const rev: boolean[] = new Array<boolean>(order.length).fill(false);
+    let anchor: Coordinates = { ...dockCenter };
+    for (let k = 0; k < order.length; k++) {
+      const st = strips[order[k]];
+      const aElev = grid.getElevation(anchor.x, anchor.y);
+      const dS =
+        Math.abs(st.start.x - anchor.x) +
+        Math.abs(st.start.y - anchor.y) +
+        Math.max(0, grid.getElevation(st.start.x, st.start.y) - aElev) * energyConfig.slopeClimbEnergy * 1.5;
+      const dE =
+        Math.abs(st.end.x - anchor.x) +
+        Math.abs(st.end.y - anchor.y) +
+        Math.max(0, grid.getElevation(st.end.x, st.end.y) - aElev) * energyConfig.slopeClimbEnergy * 1.5;
+      rev[k] = dE < dS;
+      anchor = rev[k] ? st.start : st.end;
+    }
+
+    const evalTour = (ord: number[], rv: boolean[]): number => {
+      const pts: Coordinates[] = [];
+      for (let k = 0; k < ord.length; k++) {
+        const cells = strips[ord[k]].cells;
+        if (rv[k]) {
+          for (let idx = cells.length - 1; idx >= 0; idx--) pts.push(cells[idx]);
+        } else {
+          for (let idx = 0; idx < cells.length; idx++) pts.push(cells[idx]);
+        }
+      }
+      return evalPointSeq(pts);
+    };
+
+    const greedyOrder: number[] = [];
+    const greedyRev: boolean[] = [];
+    const gUsed = new Uint8Array(N);
+    const gCur = rootIdx;
+    const gD0 = Math.abs(strips[gCur].start.x - dockCenter.x) + Math.abs(strips[gCur].start.y - dockCenter.y);
+    const gD1 = Math.abs(strips[gCur].end.x - dockCenter.x) + Math.abs(strips[gCur].end.y - dockCenter.y);
+    gUsed[gCur] = 1;
+    greedyOrder.push(gCur);
+    greedyRev.push(gD1 < gD0);
+    let gPt = greedyRev[0] ? strips[gCur].start : strips[gCur].end;
+    for (let s = 1; s < N; s++) {
+      let bestI = -1;
+      let bestR = false;
+      let bestSc = Number.POSITIVE_INFINITY;
+      const gElev = grid.getElevation(gPt.x, gPt.y);
+      for (let i = 0; i < N; i++) {
+        if (gUsed[i]) continue;
+        const st = strips[i];
+        const ds = Math.abs(st.start.x - gPt.x) + Math.abs(st.start.y - gPt.y) +
+          Math.max(0, grid.getElevation(st.start.x, st.start.y) - gElev) * energyConfig.slopeClimbEnergy * 1.8;
+        const de = Math.abs(st.end.x - gPt.x) + Math.abs(st.end.y - gPt.y) +
+          Math.max(0, grid.getElevation(st.end.x, st.end.y) - gElev) * energyConfig.slopeClimbEnergy * 1.8;
+        if (ds < bestSc) { bestSc = ds; bestI = i; bestR = false; }
+        if (de < bestSc) { bestSc = de; bestI = i; bestR = true; }
+      }
+      if (bestI === -1) break;
+      gUsed[bestI] = 1;
+      greedyOrder.push(bestI);
+      greedyRev.push(bestR);
+      gPt = bestR ? strips[bestI].start : strips[bestI].end;
+    }
+
+    let bestOrder = [...order];
+    let bestRev = [...rev];
+    let bestCost = evalTour(bestOrder, bestRev);
+    const greedyCost = evalTour(greedyOrder, greedyRev);
+    if (greedyCost < bestCost) {
+      bestCost = greedyCost;
+      bestOrder = greedyOrder;
+      bestRev = greedyRev;
+    }
+
+    const monoAsc = Array.from({ length: N }, (_, i) => i);
+    const monoDesc = [...monoAsc].reverse();
+    const buildMonoRev = (ord: number[]): boolean[] => {
+      const rv: boolean[] = new Array<boolean>(N).fill(false);
+      let pt: Coordinates = { ...dockCenter };
+      for (let k = 0; k < N; k++) {
+        const st = strips[ord[k]];
+        const dS = Math.abs(st.start.x - pt.x) + Math.abs(st.start.y - pt.y);
+        const dE = Math.abs(st.end.x - pt.x) + Math.abs(st.end.y - pt.y);
+        rv[k] = dE < dS;
+        pt = rv[k] ? st.start : st.end;
+      }
+      return rv;
+    };
+    for (const mOrd of [monoAsc, monoDesc]) {
+      const mRev = buildMonoRev(mOrd);
+      const mCost = evalTour(mOrd, mRev);
+      if (mCost < bestCost) {
+        bestCost = mCost;
+        bestOrder = mOrd;
+        bestRev = mRev;
+      }
+    }
+
+    for (let pass = 0; pass < 3; pass++) {
+      let improved = false;
+      for (let i = 0; i < N; i++) {
+        const candRev = [...bestRev];
+        candRev[i] = !candRev[i];
+        const rc = evalTour(bestOrder, candRev);
+        if (rc + 1e-6 < bestCost) {
+          bestCost = rc;
+          bestRev = candRev;
+          improved = true;
+        }
+        const maxJ = N <= 28 ? N - 1 : Math.min(N - 1, i + 8);
+        for (let j = i + 1; j <= maxJ; j++) {
+          const candO = [...bestOrder];
+          const candR = [...bestRev];
+          let l = i;
+          let r = j;
+          while (l < r) {
+            const tmpO = candO[l];
+            candO[l] = candO[r];
+            candO[r] = tmpO;
+            const tmpR = candR[l];
+            candR[l] = !candR[r];
+            candR[r] = !tmpR;
+            l++;
+            r--;
+          }
+          if (l === r) candR[l] = !candR[l];
+          const sc = evalTour(candO, candR);
+          if (sc + 1e-6 < bestCost) {
+            bestCost = sc;
+            bestOrder = candO;
+            bestRev = candR;
+            improved = true;
+          }
+        }
+      }
+      if (!improved) break;
+    }
+
+    const finalPts: Coordinates[] = [];
+    for (let k = 0; k < bestOrder.length; k++) {
+      const cells = strips[bestOrder[k]].cells;
+      if (bestRev[k]) {
+        for (let idx = cells.length - 1; idx >= 0; idx--) finalPts.push(cells[idx]);
+      } else {
+        for (let idx = 0; idx < cells.length; idx++) finalPts.push(cells[idx]);
+      }
+    }
+    return { pts: finalPts, cost: bestCost };
   };
 
-  // Simulated Annealing with local-window 2-opt (window <= 6 keeps spatial coherence)
-  const rng = new SeededRNG(1337 + uavIndex * 97);
-  let curCost = evalTour(order, rev);
-  let bestOrder = [...order];
-  let bestRev = [...rev];
-  let bestCost = curCost;
-
-  const iters = Math.min(350, N * 10);
-  let temp = 5.0;
-  const cooling = 0.985;
-
-  for (let it = 0; it < iters; it++) {
-    const candOrder = [...order];
-    const candRev = [...rev];
-    const i = rng.nextInt(0, N - 1);
-    const span = rng.nextInt(0, Math.min(5, N - 1 - i));
-    const j = i + span;
-    if (i === j) {
-      candRev[i] = !candRev[i];
-    } else {
-      let l = i, r = j;
-      while (l < r) {
-        const tmpO = candOrder[l];
-        candOrder[l] = candOrder[r];
-        candOrder[r] = tmpO;
-        const tmpR = candRev[l];
-        candRev[l] = !candRev[r];
-        candRev[r] = !tmpR;
-        l++;
-        r--;
-      }
-      if (l === r) candRev[l] = !candRev[l];
-    }
-
-    const candCost = evalTour(candOrder, candRev);
-    const delta = candCost - curCost;
-    if (delta < 0 || rng.next() < Math.exp(-delta / Math.max(0.05, temp))) {
-      for (let k = 0; k < N; k++) {
-        order[k] = candOrder[k];
-        rev[k] = candRev[k];
-      }
-      curCost = candCost;
-      if (candCost < bestCost) {
-        bestCost = candCost;
-        bestOrder = [...candOrder];
-        bestRev = [...candRev];
-      }
-    }
-    temp *= cooling;
+  const candSets = [vertStrips, horizStrips];
+  if (contourStrips.length > 0 && contourStrips.length <= 45) {
+    candSets.push(contourStrips);
   }
-
-  const saPts: Coordinates[] = [];
-  for (let k = 0; k < bestOrder.length; k++) {
-    const cells = strips[bestOrder[k]].cells;
-    if (bestRev[k]) {
-      for (let idx = cells.length - 1; idx >= 0; idx--) saPts.push(cells[idx]);
-    } else {
-      for (let idx = 0; idx < cells.length; idx++) saPts.push(cells[idx]);
-    }
+  let bestRes = solveStrips(candSets[0]);
+  for (let c = 1; c < candSets.length; c++) {
+    const r = solveStrips(candSets[c]);
+    if (r.cost < bestRes.cost) bestRes = r;
   }
-
-  // Compare against adaptive boustrophedon & STC baseline and pick lowest true-physics cost!
-  const stcPts = buildSTCSectorWaypoints(grid, owner, uavIndex, dockCenter, windConfig);
-  const candidates = [saPts, vertPts, stcPts].filter((c) => c.length > 0);
-  let winner = candidates[0];
-  let winCost = evalPointSeq(winner);
-  for (let c = 1; c < candidates.length; c++) {
-    const sc = evalPointSeq(candidates[c]);
-    if (sc < winCost) {
-      winCost = sc;
-      winner = candidates[c];
-    }
-  }
-  return winner;
+  return bestRes.pts;
 }

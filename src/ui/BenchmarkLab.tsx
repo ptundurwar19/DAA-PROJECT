@@ -80,14 +80,14 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
     window.setTimeout(() => {
       const seeds = [1, 2, 3, 4, 5];
       const suites: { name: string; gen: (s: number) => FieldGrid }[] = [
-        { name: 'Open Acreage (Flat)', gen: (s) => generateOpenAcreage({ seed: s, sparsePylonCount: 5 }) },
+        { name: 'Row-Crop Commercial Farm', gen: (s) => generateOpenAcreage({ seed: s, sparsePylonCount: 6 }) },
         {
-          name: 'Structured Orchard',
-          gen: (s) => generateStructuredOrchard({ seed: s, rowSpacing: 3, passageFrequency: 0.35, barrierClusters: 2 }),
+          name: 'Orchard Blocks & Windbreaks',
+          gen: (s) => generateStructuredOrchard({ seed: s, rowSpacing: 4, passageFrequency: 0.25, barrierClusters: 2 }),
         },
-        { name: 'Patchy Hotspots', gen: (s) => generatePatchyHotspotsField({ seed: s, patchCount: 11 }) },
-        { name: 'Terraced Maze', gen: (s) => generateTerracedMazeField({ seed: s }) },
-        { name: 'Sloped VRA Terrain', gen: (s) => generateSlopedVraField({ seed: s }) },
+        { name: 'Spot-Spray Pest Plots', gen: (s) => generatePatchyHotspotsField({ seed: s, patchCount: 15 }) },
+        { name: 'Terraced Hillside & Bunds', gen: (s) => generateTerracedMazeField({ seed: s }) },
+        { name: 'Sloped Contour Row-Crop', gen: (s) => generateSlopedVraField({ seed: s }) },
       ];
 
       const out: MultiFieldRow[] = suites.map((suite) => {
@@ -401,12 +401,14 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
                 <span>CS3212 Units I–VI Algorithm Portfolio</span>
               </h3>
               <div className="text-[11px] text-slate-400 bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
-                <strong className="text-amber-300">Literature-Grounded Design:</strong> Combines{' '}
-                <strong>Choset BCD</strong> (Unit II Divide &amp; Conquer),{' '}
-                <strong>0/1 Knapsack + Held-Karp Bitmask TSP DP</strong> (Unit III),{' '}
-                <strong>Gabriely &amp; Rimon MST-STC + Conflict-Free Dock Scheduling</strong> (Unit IV),{' '}
-                <strong>DARP + Edmonds-Karp Min-Cut</strong> (Unit V), and{' '}
-                <strong>2-Opt Simulated Annealing + ILP</strong> (Unit VI).
+                <strong className="text-amber-300">CS3212 Textbook-Grounded Innovation:</strong>{' '}
+                Integrates <strong>Greedy + BFS</strong> (Baseline),{' '}
+                <strong>Divide &amp; Conquer Spatial Bisection + Dijkstra</strong> (Unit II),{' '}
+                <strong>Backtracking DFS + Wind/Slope A*</strong> (Unit I/IV),{' '}
+                <strong>0/1 Knapsack + Held-Karp TSP DP</strong> (Unit III),{' '}
+                <strong>Max-Flow + Prim&apos;s MST + Conflict-Free Dock Scheduling</strong> (Units IV/V, Proposed), and{' '}
+                <strong>TSP Approx (Prim&apos;s MST + Matching + 2-Opt)</strong> (Units IV/V/VI) — plus{' '}
+                <strong>1-Dock Small/Indian Farm Mode</strong>.
               </div>
               <div className="space-y-2 text-[11px]">
                 {ALL_ALGORITHMS.map((id) => {

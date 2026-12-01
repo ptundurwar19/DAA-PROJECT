@@ -105,6 +105,7 @@ export type TopologyType =
   | 'CUSTOM_FIELD';
 
 export type DockLayoutPreset =
+  | 'SINGLE_DOCK'
   | 'CORNERS'
   | 'MID_EDGES'
   | 'CENTRAL_CROSS'
@@ -148,6 +149,9 @@ export const DOCKING_HUBS: DockingHubConfig[] = [
 ];
 
 export function getDockPresetHubs(preset: Exclude<DockLayoutPreset, 'CUSTOM' | 'OPTIMIZED'>): DockingHubConfig[] {
+  if (preset === 'SINGLE_DOCK') {
+    return [createHubFromCenter('TL', 'Farm Depot A (Center)', Math.floor(GRID_WIDTH / 2) - 1, Math.floor(GRID_HEIGHT / 2) - 1)];
+  }
   if (preset === 'MID_EDGES') {
     return [
       createHubFromCenter('TL', 'Alpha Dock', Math.floor(GRID_WIDTH / 2), 1),

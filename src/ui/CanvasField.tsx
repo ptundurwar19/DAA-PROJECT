@@ -493,6 +493,9 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
                 ctx.fillStyle = isAlt ? '#14532d' : '#166534';
               }
               ctx.fillRect(px, py, cellSize, cellSize);
+              // Subtle planted crop-row canopy strip highlight
+              ctx.fillStyle = 'rgba(74, 222, 128, 0.13)';
+              ctx.fillRect(px + cellSize * 0.08, py + cellSize * 0.28, cellSize * 0.84, cellSize * 0.44);
 
               if (dosage >= 2.5 || prio >= 3) {
                 ctx.fillStyle = 'rgba(244, 63, 94, 0.38)';
@@ -522,10 +525,11 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
 
             case CellType.FALLOW: {
               const isAlt = (x + y) % 2 === 0;
-              ctx.fillStyle = isAlt ? '#292524' : '#231f1e';
+              ctx.fillStyle = isAlt ? '#2c231c' : '#241c16';
               ctx.fillRect(px, py, cellSize, cellSize);
-              ctx.fillStyle = 'rgba(168, 162, 158, 0.2)';
-              ctx.fillRect(px + cellSize * 0.42, py + cellSize * 0.42, cellSize * 0.16, cellSize * 0.16);
+              // Faint tractor-track furrow stripe so farm alleys are clearly visible
+              ctx.fillStyle = 'rgba(180, 145, 108, 0.22)';
+              ctx.fillRect(px + cellSize * 0.1, py + cellSize * 0.44, cellSize * 0.8, cellSize * 0.12);
               break;
             }
 

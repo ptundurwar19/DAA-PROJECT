@@ -602,7 +602,7 @@ export class FieldGrid {
       throw new Error('Invalid serialized 40x40 FieldGrid payload');
     }
     const docks =
-      Array.isArray(obj.docks) && obj.docks.length === 4
+      Array.isArray(obj.docks) && obj.docks.length >= 1 && obj.docks.length <= 4
         ? obj.docks.map((d) => createHubFromCenter(d.id, d.name, d.cx, d.cy))
         : undefined;
     return new FieldGrid(

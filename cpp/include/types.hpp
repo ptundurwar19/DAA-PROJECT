@@ -53,7 +53,21 @@ inline DockHub makeHub(const char* id, const char* name, int cx, int cy) {
   return {id, name, x - 1, y - 1, {x, y}};
 }
 
+inline int getDockPresetCount(const std::string& preset) {
+  return preset == "SINGLE_DOCK" ? 1 : 4;
+}
+
 inline std::array<DockHub, 4> getDockPreset(const std::string& preset) {
+  if (preset == "SINGLE_DOCK") {
+    int cx = GRID_W / 2 - 1;
+    int cy = GRID_H / 2 - 1;
+    return {{
+        makeHub("TL", "Alpha", cx, cy),
+        makeHub("TL", "Alpha", cx, cy),
+        makeHub("TL", "Alpha", cx, cy),
+        makeHub("TL", "Alpha", cx, cy)
+    }};
+  }
   if (preset == "MID_EDGES") {
     return {{
         makeHub("TL", "Alpha", GRID_W / 2, 1),

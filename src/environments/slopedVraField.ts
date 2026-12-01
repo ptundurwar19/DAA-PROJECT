@@ -28,35 +28,44 @@ export function generateSlopedVraField(options: SlopedVraOptions): FieldGrid {
   }
   grid.clear();
 
-  // 1. Generate smooth hilltop / ridge elevation field (0..4)
-  const peakX = rng.nextInt(15, 24);
-  const peakY = rng.nextInt(15, 24);
+  // 1. Generate rectangular concentric hillside terrace elevation (0..6) + 5-row wide contour beds
+  const peakX = rng.nextInt(16, 23);
+  const peakY = rng.nextInt(16, 23);
   for (let y = 0; y < GRID_HEIGHT; y++) {
     for (let x = 0; x < GRID_WIDTH; x++) {
-      const dist = Math.hypot(x - peakX, y - peakY);
-      const elev = Math.max(0, Math.min(4, Math.round(4.4 - dist / 4.2)));
+      const ring = Math.max(Math.abs(x - peakX), Math.abs(y - peakY));
+      const elev = Math.max(0, Math.min(6, Math.round(6.0 - ring / 2.6)));
       grid.setElevation(x, y, elev);
 
-      // Variable-Rate dense canopy patches on mid/lower slopes (2x demand, 2x priority)
       if (!grid.isDockZone(x, y)) {
-        const wave = Math.sin((x + seed) * 0.25) + Math.cos((y - seed) * 0.25);
-        if (wave > 0.75) {
+        const isHeadland = x < 3 || x >= GRID_WIDTH - 3 || y < 3 || y >= GRID_HEIGHT - 3;
+        // Contour grass-bunds every 6th Chebyshev ring (5-cell-wide constant-elevation crop terraces)
+        const isContourBund = !isHeadland && ring > 2 && ring % 6 === 5;
+        if (isHeadland || isContourBund) {
+          grid.setCell(x, y, CellType.FALLOW);
+        } else {
           const idx = grid.getIndex(x, y);
-          grid.setDemandByIndex(idx, 2);
-          grid.setPriorityByIndex(idx, 2);
+          const wave = Math.sin((x + seed) * 0.25) + Math.cos((y - seed) * 0.25);
+          if (elev <= 1 && wave > 0.35) {
+            grid.setDemandByIndex(idx, 3);
+            grid.setPriorityByIndex(idx, 2);
+          } else if (wave > 0.55) {
+            grid.setDemandByIndex(idx, 2);
+            grid.setPriorityByIndex(idx, 2);
+          }
         }
       }
     }
   }
 
-  // 2. Place sparse boulder / ridge outcrops (non-blocking)
+  // 2. Place sparse boulder outcrops cleanly inside mid contour beds
   let placed = 0;
   let attempts = 0;
-  while (placed < 10 && attempts < 300) {
+  while (placed < 5 && attempts < 300) {
     attempts++;
     const x = rng.nextInt(5, GRID_WIDTH - 6);
     const y = rng.nextInt(5, GRID_HEIGHT - 6);
-    if (grid.isDockZone(x, y) || grid.getCell(x, y) === CellType.OBSTACLE) continue;
+    if (grid.isDockZone(x, y) || grid.getCell(x, y) !== CellType.UNCOV_CROP) continue;
 
     let nearDock = false;
     for (const h of grid.getDockHubs()) {

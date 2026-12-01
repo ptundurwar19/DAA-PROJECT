@@ -79,11 +79,11 @@ interface ControlDeckProps {
 }
 
 const TOPOLOGY_OPTIONS: { id: Exclude<TopologyType, 'CUSTOM_FIELD'>; label: string; icon: React.ReactNode }[] = [
-  { id: 'OPEN_ACREAGE', label: 'Open Flat', icon: <Sprout className="w-3 h-3" /> },
-  { id: 'STRUCTURED_ORCHARD', label: 'Orchard', icon: <Trees className="w-3 h-3" /> },
-  { id: 'PATCHY_HOTSPOTS', label: 'Patchy Spot', icon: <Flame className="w-3 h-3" /> },
-  { id: 'TERRACED_MAZE', label: 'Terrace Maze', icon: <LayoutGrid className="w-3 h-3" /> },
-  { id: 'SLOPED_VRA_TERRAIN', label: 'Sloped VRA', icon: <Mountain className="w-3 h-3" /> },
+  { id: 'OPEN_ACREAGE', label: 'Row-Crop Farm', icon: <Sprout className="w-3 h-3" /> },
+  { id: 'STRUCTURED_ORCHARD', label: 'Orchard Alleys', icon: <Trees className="w-3 h-3" /> },
+  { id: 'PATCHY_HOTSPOTS', label: 'Spot-Spray Plots', icon: <Flame className="w-3 h-3" /> },
+  { id: 'TERRACED_MAZE', label: 'Terrace Hills', icon: <LayoutGrid className="w-3 h-3" /> },
+  { id: 'SLOPED_VRA_TERRAIN', label: 'Contour Slope', icon: <Mountain className="w-3 h-3" /> },
 ];
 
 export const ControlDeck: React.FC<ControlDeckProps> = ({
@@ -155,11 +155,13 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
   ];
 
   const dockPresets: { id: Exclude<DockLayoutPreset, 'CUSTOM'>; label: string }[] = [
+    { id: 'SINGLE_DOCK', label: '1 Dock (Small Farm)' },
     { id: 'CORNERS', label: 'Corners' },
     { id: 'MID_EDGES', label: 'Mid-Edges' },
     { id: 'CENTRAL_CROSS', label: 'Central' },
     { id: 'OPTIMIZED', label: 'k-Median Opt' },
   ];
+  const activeDockCount = dockPreset === 'SINGLE_DOCK' ? 1 : 4;
 
   const dockSlotLabels = ['A', 'B', 'C', 'D'];
   const windShiftEnabled = Boolean(windConfig.shiftAtTick && windConfig.shiftAtTick > 0);
@@ -350,22 +352,22 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
             ))}
           </div>
 
-          {simMode === 'FLEET' && (
+          {simMode === 'FLEET' && activeDockCount > 1 && (
             <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800">
               <span className="px-1.5 text-slate-500">Launch:</span>
               {Array.from({ length: isSingleTab ? 1 : fleetSize }, (_, uIdx) => {
-                const assignedDock = dockAssignments[uIdx] ?? uIdx;
+                const assignedDock = (dockAssignments[uIdx] ?? uIdx) % activeDockCount;
                 return (
                   <button
                     key={uIdx}
                     type="button"
                     onClick={() => {
                       const next = [...dockAssignments];
-                      next[uIdx] = (assignedDock + 1) % 4;
+                      next[uIdx] = (assignedDock + 1) % activeDockCount;
                       onSetDockAssignments(next);
                     }}
                     className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 transition-colors"
-                    title={`Click to change UAV-${uIdx + 1} home dock (A/B/C/D)`}
+                    title={`Click to change UAV-${uIdx + 1} home dock`}
                   >
                     U{uIdx + 1}&rarr;{dockSlotLabels[assignedDock]}
                   </button>
@@ -385,6 +387,11 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
                 </button>
               )}
             </div>
+          )}
+          {simMode === 'FLEET' && activeDockCount === 1 && (
+            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              All UAVs Launch Dock A (Single-Dock Indian Farm)
+            </span>
           )}
         </div>
         {dockPreset === 'CUSTOM' && (

@@ -5,7 +5,7 @@
  */
 
 import { FieldGrid } from './FieldGrid';
-import { CellType, DockingHubConfig, TOTAL_CELLS, createHubFromCenter } from './types';
+import { CellType, DockingHubConfig, TOTAL_CELLS, createHubFromCenter, getDockPresetHubs } from './types';
 
 const DIRS4: readonly [number, number][] = [
   [0, -1],
@@ -178,10 +178,12 @@ export function assignVoronoiSectors(
     [-1, 1],
   ];
   const dockUseCount = [0, 0, 0, 0];
+  if (hubs.length === 0) return owner;
 
   for (let u = 0; u < activeUavs.length; u++) {
     if (!activeUavs[u]) continue;
-    const dockIdx = uavDockIndices ? (uavDockIndices[u] ?? u) : u;
+    const rawIdx = uavDockIndices ? (uavDockIndices[u] ?? u) : u;
+    const dockIdx = ((rawIdx % hubs.length) + hubs.length) % hubs.length;
     const hub = hubs[dockIdx];
     if (!hub) continue;
     const c = hub.centerCoordinates;
@@ -267,8 +269,10 @@ export function assignFlowBalancedSectors(
   ];
   const dockUseCount = [0, 0, 0, 0];
   const seeds: { u: number; x: number; y: number }[] = [];
+  if (hubs.length === 0) return baseOwner;
   for (const u of activeIds) {
-    const dockIdx = uavDockIndices ? (uavDockIndices[u] ?? u) : u;
+    const rawIdx = uavDockIndices ? (uavDockIndices[u] ?? u) : u;
+    const dockIdx = ((rawIdx % hubs.length) + hubs.length) % hubs.length;
     const hub = hubs[dockIdx];
     if (!hub) continue;
     const c = hub.centerCoordinates;
@@ -324,7 +328,7 @@ export function assignFlowBalancedSectors(
   const cellLoad = new Float64Array(TOTAL_CELLS);
   for (let i = 0; i < TOTAL_CELLS; i++) {
     if (grid.getCellByIndex(i) === CellType.UNCOV_CROP) {
-      const w = 1 + 0.35 * Math.max(0, grid.getDosageByIndex(i) - 1);
+      const w = 1 + 0.06 * Math.max(0, grid.getDosageByIndex(i) - 1);
       cellLoad[i] = w;
       totalLoad += w;
     }
@@ -515,11 +519,16 @@ export function assignFlowBalancedSectors(
 /**
  * Graph k-Median Facility Location Optimizer:
  * Evaluates obstacle-free 3x3 candidate pads via exact BFS distance fields and selects
- * 4 non-overlapping depots minimizing average crop-to-nearest-depot return distance.
+ * `targetDockCount` (1 to 4) non-overlapping depots minimizing average crop-to-nearest-depot distance.
  */
-export function optimizeDockLocationsKMedian(grid: FieldGrid): DockingHubConfig[] {
+export function optimizeDockLocationsKMedian(
+  grid: FieldGrid,
+  targetDockCount?: number
+): DockingHubConfig[] {
   const W = grid.width;
   const H = grid.height;
+  const baseHubs = grid.getDockHubs();
+  const targetK = Math.min(4, Math.max(1, targetDockCount ?? baseHubs.length));
 
   // 1. Collect valid obstacle-free 3x3 candidate centers on a coarse lattice
   const candidates: { x: number; y: number }[] = [];
@@ -540,8 +549,8 @@ export function optimizeDockLocationsKMedian(grid: FieldGrid): DockingHubConfig[
   }
 
   // Fallback if field is very dense
-  if (candidates.length < 4) {
-    return grid.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }));
+  if (candidates.length < targetK) {
+    return baseHubs.slice(0, targetK).map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }));
   }
 
   // 2. Sample traversable crop indices (stride 2) for fast k-median objective evaluation
@@ -599,7 +608,7 @@ export function optimizeDockLocationsKMedian(grid: FieldGrid): DockingHubConfig[
     return false;
   };
 
-  for (let k = 0; k < 4; k++) {
+  for (let k = 0; k < targetK; k++) {
     let bestCand = -1;
     let bestTotal = Number.POSITIVE_INFINITY;
     for (let ci = 0; ci < candidates.length; ci++) {
@@ -639,12 +648,12 @@ export function optimizeDockLocationsKMedian(grid: FieldGrid): DockingHubConfig[
     return total;
   };
 
-  if (chosen.length === 4) {
+  if (chosen.length === targetK && targetK > 1) {
     let bestObj = evalSet(chosen);
     let improved = true;
     while (improved) {
       improved = false;
-      for (let slot = 0; slot < 4; slot++) {
+      for (let slot = 0; slot < targetK; slot++) {
         const orig = chosen[slot];
         for (let ci = 0; ci < candidates.length; ci++) {
           if (overlapsChosen(ci, slot)) continue;
@@ -662,18 +671,23 @@ export function optimizeDockLocationsKMedian(grid: FieldGrid): DockingHubConfig[
     }
   }
 
-  const baseHubs = grid.getDockHubs();
+  if (targetK === 1) {
+    const pt = chosen.length > 0 ? candidates[chosen[0]] : baseHubs[0].centerCoordinates;
+    return [createHubFromCenter('TL', 'Farm Depot A (Opt)', pt.x, pt.y)];
+  }
+
   // Assign chosen coordinates to TL/TR/BL/BR slots in consistent spatial order (NW, NE, SW, SE)
   const pts = chosen.map((ci) => candidates[ci]);
   while (pts.length < 4) {
-    pts.push(baseHubs[pts.length].centerCoordinates);
+    pts.push((baseHubs[pts.length] ?? baseHubs[0]).centerCoordinates);
   }
   pts.sort((a, b) => a.y - b.y || a.x - b.x);
   const top = pts.slice(0, 2).sort((a, b) => a.x - b.x);
   const bot = pts.slice(2, 4).sort((a, b) => a.x - b.x);
   const ordered = [top[0], top[1], bot[0], bot[1]];
 
-  return baseHubs.map((h, idx) =>
+  const defaultTemplates = getDockPresetHubs('CORNERS');
+  return defaultTemplates.map((h, idx) =>
     createHubFromCenter(h.id, h.name, ordered[idx].x, ordered[idx].y)
   );
 }

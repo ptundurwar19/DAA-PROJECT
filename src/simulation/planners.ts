@@ -129,10 +129,7 @@ export function runCoverageMission(
     Math.max(0, Math.min(hubs.length - 1, options.dockAssignments?.[i] ?? i))
   );
 
-  const useFlowBalance =
-    algorithm === 'PROPOSED_FLOW_STC_V3' ||
-    algorithm === 'SA_2OPT_VRA' ||
-    algorithm === 'BOUSTROPHEDON_SWEEP';
+  const useFlowBalance = algorithm === 'PROPOSED_FLOW_STC_V3';
 
   let sectorOwner = useFlowBalance
     ? assignFlowBalancedSectors(grid, activeUavs, uavHomeDocks)
@@ -467,7 +464,10 @@ export function runCoverageMission(
           uav.sorties++;
           uav.status = 'COVERING';
           uav.plannedPath = [];
-          // Keep uav.waypointCursor intact so precomputed TSP / STC / SA tours resume where they left off!
+          if (algorithm === 'PROPOSED_FLOW_STC_V3') {
+            uav.waypointQueue = buildTourForUav(uav.id, { x: uav.x, y: uav.y }, activeWind);
+            uav.waypointCursor = 0;
+          }
         }
         continue;
       }

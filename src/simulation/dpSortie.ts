@@ -284,24 +284,25 @@ function solveHeldKarpBatch(
     );
     const e0 = Math.min(p0 ? p0.energyCost : 1e6, p0Rev ? p0Rev.energyCost : 1e6);
     startCost[i] = e0;
-    // Closed-loop depot return cost from cluster i back toward startPoint
-    const dBack = Math.min(
-      Math.abs(clusters[i].exit.x - startPoint.x) + Math.abs(clusters[i].exit.y - startPoint.y),
-      Math.abs(clusters[i].entry.x - startPoint.x) + Math.abs(clusters[i].entry.y - startPoint.y)
-    );
-    endCost[i] = dBack * energyConfig.moveEnergy * 0.6;
+    endCost[i] = 0;
 
     for (let j = 0; j < K; j++) {
       if (i === j) continue;
-      const dEE = Math.abs(clusters[i].exit.x - clusters[j].entry.x) + Math.abs(clusters[i].exit.y - clusters[j].entry.y);
-      const dES = Math.abs(clusters[i].exit.x - clusters[j].exit.x) + Math.abs(clusters[i].exit.y - clusters[j].exit.y);
-      const dSE = Math.abs(clusters[i].entry.x - clusters[j].entry.x) + Math.abs(clusters[i].entry.y - clusters[j].entry.y);
-      const dSS = Math.abs(clusters[i].entry.x - clusters[j].exit.x) + Math.abs(clusters[i].entry.y - clusters[j].exit.y);
-      const bestManh = Math.min(dEE, dES, dSE, dSS);
+      // Compute true closest cell-pair transition across the two clusters
+      let fromPt = clusters[i].exit;
+      let targetPt = clusters[j].entry;
+      let bestManh = Number.POSITIVE_INFINITY;
+      for (const ca of clusters[i].cells) {
+        for (const cb of clusters[j].cells) {
+          const d = Math.abs(ca.x - cb.x) + Math.abs(ca.y - cb.y);
+          if (d < bestManh) {
+            bestManh = d;
+            fromPt = ca;
+            targetPt = cb;
+          }
+        }
+      }
       if (bestManh <= 25) {
-        const useRevJ = Math.min(dES, dSS) < Math.min(dEE, dSE);
-        const targetPt = useRevJ ? clusters[j].exit : clusters[j].entry;
-        const fromPt = Math.min(dEE, dES) <= Math.min(dSE, dSS) ? clusters[i].exit : clusters[i].entry;
         const pij = findWindTurnPathAStar(
           grid,
           fromPt,
@@ -372,6 +373,89 @@ function solveHeldKarpBatch(
   return order.map((idx) => clusters[idx]);
 }
 
+function orientClusterFromAnchor(
+  cells: readonly Coordinates[],
+  anchor: Coordinates,
+  gridWidth: number,
+  nextTarget?: Coordinates
+): Coordinates[] {
+  if (cells.length <= 2 || cells.length > 49) {
+    const dEntry = Math.abs(cells[0].x - anchor.x) + Math.abs(cells[0].y - anchor.y);
+    const dExit = Math.abs(cells[cells.length - 1].x - anchor.x) + Math.abs(cells[cells.length - 1].y - anchor.y);
+    return dExit < dEntry ? [...cells].reverse() : [...cells];
+  }
+  const inSet = new Set(cells.map((c) => c.y * gridWidth + c.x));
+  let minX = gridWidth, maxX = -1, minY = 40, maxY = -1;
+  for (const c of cells) {
+    if (c.x < minX) minX = c.x;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.y > maxY) maxY = c.y;
+  }
+  const cands: Coordinates[][] = [];
+  for (const vert of [true, false]) {
+    for (const revOuter of [false, true]) {
+      for (const revInner of [false, true]) {
+        const seq: Coordinates[] = [];
+        let flip = revInner;
+        if (vert) {
+          for (let ox = minX; ox <= maxX; ox++) {
+            const x = revOuter ? maxX - (ox - minX) : ox;
+            let emitted = false;
+            for (let oy = minY; oy <= maxY; oy++) {
+              const y = flip ? maxY - (oy - minY) : oy;
+              if (inSet.has(y * gridWidth + x)) {
+                seq.push({ x, y });
+                emitted = true;
+              }
+            }
+            if (emitted) flip = !flip;
+          }
+        } else {
+          for (let oy = minY; oy <= maxY; oy++) {
+            const y = revOuter ? maxY - (oy - minY) : oy;
+            let emitted = false;
+            for (let ox = minX; ox <= maxX; ox++) {
+              const x = flip ? maxX - (ox - minX) : ox;
+              if (inSet.has(y * gridWidth + x)) {
+                seq.push({ x, y });
+                emitted = true;
+              }
+            }
+            if (emitted) flip = !flip;
+          }
+        }
+        if (seq.length === cells.length) cands.push(seq);
+      }
+    }
+  }
+  if (cands.length === 0) return [...cells];
+  let best = cands[0];
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const seq of cands) {
+    let sc = Math.abs(seq[0].x - anchor.x) + Math.abs(seq[0].y - anchor.y);
+    if (nextTarget) {
+      const last = seq[seq.length - 1];
+      sc += 0.35 * (Math.abs(last.x - nextTarget.x) + Math.abs(last.y - nextTarget.y));
+    }
+    let prevH = -1;
+    for (let i = 1; i < seq.length; i++) {
+      const dx = seq[i].x - seq[i - 1].x;
+      const dy = seq[i].y - seq[i - 1].y;
+      const manh = Math.abs(dx) + Math.abs(dy);
+      const nh = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 1 : 3) : dy >= 0 ? 2 : 0;
+      const t = prevH === -1 ? 0 : Math.abs(nh - prevH) === 3 ? 1 : Math.abs(nh - prevH);
+      sc += manh + t * 1.4;
+      prevH = nh;
+    }
+    if (sc < bestScore) {
+      bestScore = sc;
+      best = seq;
+    }
+  }
+  return best;
+}
+
 /**
  * Unit III Combined 0/1 Knapsack Sortie Packing + Exact Held-Karp Bitmask TSP DP.
  * Groups crop islands, packs highest-priority islands per sortie tank capacity,
@@ -393,16 +477,12 @@ export function buildHeldKarpClusterTour(
     const ordered = solveHeldKarpBatch(grid, remaining, dockCenter, energyConfig, windConfig);
     const waypoints: Coordinates[] = [];
     let anchor: Coordinates = { ...dockCenter };
-    for (const cl of ordered) {
-      const dEntry = Math.abs(cl.entry.x - anchor.x) + Math.abs(cl.entry.y - anchor.y);
-      const dExit = Math.abs(cl.exit.x - anchor.x) + Math.abs(cl.exit.y - anchor.y);
-      if (dExit < dEntry) {
-        for (let k = cl.cells.length - 1; k >= 0; k--) waypoints.push(cl.cells[k]);
-        anchor = cl.entry;
-      } else {
-        waypoints.push(...cl.cells);
-        anchor = cl.exit;
-      }
+    for (let ci = 0; ci < ordered.length; ci++) {
+      const cl = ordered[ci];
+      const nxt = ci + 1 < ordered.length ? ordered[ci + 1].entry : undefined;
+      const oriented = orientClusterFromAnchor(cl.cells, anchor, grid.width, nxt);
+      for (const p of oriented) waypoints.push(p);
+      anchor = oriented[oriented.length - 1];
     }
     return waypoints;
   }
@@ -445,16 +525,12 @@ export function buildHeldKarpClusterTour(
       if (chunk.length > 1) {
         chunk = solveHeldKarpBatch(grid, chunk, anchor, energyConfig, windConfig);
       }
-      for (const cl of chunk) {
-        const dEntry = Math.abs(cl.entry.x - anchor.x) + Math.abs(cl.entry.y - anchor.y);
-        const dExit = Math.abs(cl.exit.x - anchor.x) + Math.abs(cl.exit.y - anchor.y);
-        if (dExit < dEntry) {
-          for (let k = cl.cells.length - 1; k >= 0; k--) waypoints.push(cl.cells[k]);
-          anchor = cl.entry;
-        } else {
-          waypoints.push(...cl.cells);
-          anchor = cl.exit;
-        }
+      for (let ci = 0; ci < chunk.length; ci++) {
+        const cl = chunk[ci];
+        const nxt = ci + 1 < chunk.length ? chunk[ci + 1].entry : undefined;
+        const oriented = orientClusterFromAnchor(cl.cells, anchor, grid.width, nxt);
+        for (const p of oriented) waypoints.push(p);
+        anchor = oriented[oriented.length - 1];
       }
     }
   }
@@ -479,7 +555,7 @@ export function packSortieKnapsackDP(
 
   for (let i = 0; i < n; i++) {
     const wt = Math.max(1, clusters[i].demandSum);
-    const val = clusters[i].prioritySum;
+    const val = clusters[i].prioritySum * 10 + 1;
     for (let w = W; w >= wt; w--) {
       if (dp[w - wt] + val > dp[w]) {
         dp[w] = dp[w - wt] + val;

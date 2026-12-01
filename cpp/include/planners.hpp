@@ -184,30 +184,188 @@ inline std::vector<Coord> buildSimpleSerpentineSlice(const FieldGrid& grid,
   std::vector<Coord> pts;
   if (useVert) {
     bool startR = std::abs(dockCenter.x - maxX) < std::abs(dockCenter.x - minX);
-    bool startB = std::abs(dockCenter.y - maxY) < std::abs(dockCenter.y - minY);
+    bool rev = std::abs(dockCenter.y - maxY) < std::abs(dockCenter.y - minY);
     for (int step = 0; step <= maxX - minX; ++step) {
       int col = startR ? (maxX - step) : (minX + step);
-      bool rev = startB ? (step % 2 == 0) : (step % 2 == 1);
+      bool emitted = false;
       for (int dy = 0; dy <= maxY - minY; ++dy) {
         int row = rev ? (maxY - dy) : (minY + dy);
         int idx = FieldGrid::index(col, row);
-        if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) pts.push_back({col, row});
+        if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) {
+          pts.push_back({col, row});
+          emitted = true;
+        }
       }
+      if (emitted) rev = !rev;
     }
   } else {
     bool startB = std::abs(dockCenter.y - maxY) < std::abs(dockCenter.y - minY);
-    bool startR = std::abs(dockCenter.x - maxX) < std::abs(dockCenter.x - minX);
+    bool rev = std::abs(dockCenter.x - maxX) < std::abs(dockCenter.x - minX);
     for (int step = 0; step <= maxY - minY; ++step) {
       int row = startB ? (maxY - step) : (minY + step);
-      bool rev = startR ? (step % 2 == 0) : (step % 2 == 1);
+      bool emitted = false;
       for (int dx = 0; dx <= maxX - minX; ++dx) {
         int col = rev ? (maxX - dx) : (minX + dx);
         int idx = FieldGrid::index(col, row);
-        if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) pts.push_back({col, row});
+        if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) {
+          pts.push_back({col, row});
+          emitted = true;
+        }
       }
+      if (emitted) rev = !rev;
     }
   }
   return pts;
+}
+
+inline std::vector<Coord> buildDivideAndConquerRows(const FieldGrid& grid,
+                                                    const std::array<int8_t, TOTAL_CELLS>& owner,
+                                                    int uavIdx,
+                                                    Coord dockCenter) {
+  auto sweepBlock = [&](int x0, int x1, int y0, int y1, Coord hint) -> std::vector<Coord> {
+    int horizAdj = 0, vertAdj = 0, count = 0;
+    for (int y = y0; y <= y1; ++y) {
+      for (int x = x0; x <= x1; ++x) {
+        int idx = FieldGrid::index(x, y);
+        if (owner[idx] != uavIdx || grid.cells[idx] != UNCOV_CROP) continue;
+        count++;
+        if (x + 1 <= x1 && owner[FieldGrid::index(x + 1, y)] == uavIdx && grid.get(x + 1, y) == UNCOV_CROP) horizAdj++;
+        if (y + 1 <= y1 && owner[FieldGrid::index(x, y + 1)] == uavIdx && grid.get(x, y + 1) == UNCOV_CROP) vertAdj++;
+      }
+    }
+    if (count == 0) return {};
+    std::vector<Coord> pts;
+    if (horizAdj >= vertAdj) {
+      bool fromBot = std::abs(hint.y - y1) < std::abs(hint.y - y0);
+      bool rev = std::abs(hint.x - x1) < std::abs(hint.x - x0);
+      for (int sy = 0; sy <= y1 - y0; ++sy) {
+        int y = fromBot ? (y1 - sy) : (y0 + sy);
+        bool emitted = false;
+        for (int sx = 0; sx <= x1 - x0; ++sx) {
+          int x = rev ? (x1 - sx) : (x0 + sx);
+          int idx = FieldGrid::index(x, y);
+          if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) {
+            pts.push_back({x, y});
+            emitted = true;
+          }
+        }
+        if (emitted) rev = !rev;
+      }
+    } else {
+      bool fromR = std::abs(hint.x - x1) < std::abs(hint.x - x0);
+      bool rev = std::abs(hint.y - y1) < std::abs(hint.y - y0);
+      for (int sx = 0; sx <= x1 - x0; ++sx) {
+        int x = fromR ? (x1 - sx) : (x0 + sx);
+        bool emitted = false;
+        for (int sy = 0; sy <= y1 - y0; ++sy) {
+          int y = rev ? (y1 - sy) : (y0 + sy);
+          int idx = FieldGrid::index(x, y);
+          if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) {
+            pts.push_back({x, y});
+            emitted = true;
+          }
+        }
+        if (emitted) rev = !rev;
+      }
+    }
+    return pts;
+  };
+
+  struct SelfRec {
+    static std::vector<Coord> run(const FieldGrid& grid,
+                                  const std::array<int8_t, TOTAL_CELLS>& owner,
+                                  int uavIdx,
+                                  const decltype(sweepBlock)& sweep,
+                                  int x0, int x1, int y0, int y1,
+                                  Coord hint, int depth) {
+      int minX = x1, maxX = x0, minY = y1, maxY = y0;
+      int cropCount = 0, obsCount = 0;
+      for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+          int idx = FieldGrid::index(x, y);
+          if (owner[idx] == uavIdx) {
+            if (grid.cells[idx] == OBSTACLE) obsCount++;
+            else if (grid.cells[idx] == UNCOV_CROP) {
+              cropCount++;
+              minX = std::min(minX, x); maxX = std::max(maxX, x);
+              minY = std::min(minY, y); maxY = std::max(maxY, y);
+            }
+          }
+        }
+      }
+      if (cropCount == 0) return {};
+      int bw = maxX - minX + 1, bh = maxY - minY + 1;
+      if (depth >= 4 || (obsCount == 0 && bw * bh <= 144) || (bw < 6 && bh < 6)) {
+        return sweep(minX, maxX, minY, maxY, hint);
+      }
+
+      bool splitV = bw >= bh;
+      int splitP = splitV ? ((minX + maxX) >> 1) : ((minY + maxY) >> 1);
+      double bestScore = 1e12;
+      for (int cx = minX + 2; cx <= maxX - 2; ++cx) {
+        int obsCol = 0, cropCol = 0;
+        for (int y = minY; y <= maxY; ++y) {
+          uint8_t c = grid.get(cx, y);
+          if (c == OBSTACLE) obsCol++;
+          else if (c == UNCOV_CROP && owner[FieldGrid::index(cx, y)] == uavIdx) cropCol++;
+        }
+        if (obsCol > 0 || cropCol == 0) {
+          double sc = std::abs((cx - minX) - (maxX - cx)) - obsCol * 6.0 - (cropCol == 0 ? 4.0 : 0.0);
+          if (sc < bestScore) { bestScore = sc; splitV = true; splitP = cx; }
+        }
+      }
+      for (int cy = minY + 2; cy <= maxY - 2; ++cy) {
+        int obsRow = 0, cropRow = 0;
+        for (int x = minX; x <= maxX; ++x) {
+          uint8_t c = grid.get(x, cy);
+          if (c == OBSTACLE) obsRow++;
+          else if (c == UNCOV_CROP && owner[FieldGrid::index(x, cy)] == uavIdx) cropRow++;
+        }
+        if (obsRow > 0 || cropRow == 0) {
+          double sc = std::abs((cy - minY) - (maxY - cy)) - obsRow * 6.0 - (cropRow == 0 ? 4.0 : 0.0);
+          if (sc < bestScore) { bestScore = sc; splitV = false; splitP = cy; }
+        }
+      }
+      if (bestScore >= 1e11 && obsCount == 0) return sweep(minX, maxX, minY, maxY, hint);
+
+      int lx0 = minX, lx1 = splitV ? splitP : maxX, ly0 = minY, ly1 = splitV ? maxY : splitP;
+      int rx0 = splitV ? (splitP + 1) : minX, rx1 = maxX, ry0 = splitV ? minY : (splitP + 1), ry1 = maxY;
+      double dL = std::abs((lx0 + lx1) * 0.5 - hint.x) + std::abs((ly0 + ly1) * 0.5 - hint.y);
+      double dR = std::abs((rx0 + rx1) * 0.5 - hint.x) + std::abs((ry0 + ry1) * 0.5 - hint.y);
+      bool leftFirst = dL <= dR;
+      auto p1 = leftFirst ? run(grid, owner, uavIdx, sweep, lx0, lx1, ly0, ly1, hint, depth + 1)
+                          : run(grid, owner, uavIdx, sweep, rx0, rx1, ry0, ry1, hint, depth + 1);
+      Coord nextH = p1.empty() ? hint : p1.back();
+      auto p2 = leftFirst ? run(grid, owner, uavIdx, sweep, rx0, rx1, ry0, ry1, nextH, depth + 1)
+                          : run(grid, owner, uavIdx, sweep, lx0, lx1, ly0, ly1, nextH, depth + 1);
+      if (p1.empty()) return p2;
+      if (p2.empty()) return p1;
+      Coord tail = p1.back();
+      int dFwd = std::abs(p2.front().x - tail.x) + std::abs(p2.front().y - tail.y);
+      int dRev = std::abs(p2.back().x - tail.x) + std::abs(p2.back().y - tail.y);
+      if (dRev < dFwd) std::reverse(p2.begin(), p2.end());
+      p1.insert(p1.end(), p2.begin(), p2.end());
+      return p1;
+    }
+  };
+  return SelfRec::run(grid, owner, uavIdx, sweepBlock, 0, GRID_W - 1, 0, GRID_H - 1, dockCenter, 0);
+}
+
+inline bool hasClearLPath(const FieldGrid& grid, Coord a, Coord b) {
+  auto check = [&](bool horizFirst) {
+    int x = a.x, y = a.y;
+    int dx = (b.x > a.x) ? 1 : (b.x < a.x ? -1 : 0);
+    int dy = (b.y > a.y) ? 1 : (b.y < a.y ? -1 : 0);
+    if (horizFirst) {
+      while (x != b.x) { x += dx; if (!grid.isTraversable(x, y)) return false; }
+      while (y != b.y) { y += dy; if (!grid.isTraversable(x, y)) return false; }
+    } else {
+      while (y != b.y) { y += dy; if (!grid.isTraversable(x, y)) return false; }
+      while (x != b.x) { x += dx; if (!grid.isTraversable(x, y)) return false; }
+    }
+    return true;
+  };
+  return check(true) || check(false);
 }
 
 inline double estimateCompactTourScore(const FieldGrid& grid,
@@ -229,7 +387,8 @@ inline double estimateCompactTourScore(const FieldGrid& grid,
     } else if (manh == 2 && pts[i].y == pts[i - 1].y && !grid.isTraversable((pts[i].x + pts[i - 1].x) >> 1, pts[i].y)) {
       wallPen = 6.0;
     } else if (manh > 2) {
-      wallPen = static_cast<double>(manh - 1) * 1.8;
+      bool blocked = (manh <= 14 && !hasClearLPath(grid, pts[i - 1], pts[i]));
+      wallPen = static_cast<double>(manh - 1) * 1.8 + (blocked ? 8.5 : 0.0);
     }
     score += manh * windMoveMultiplier(nh, wind) + turns * 1.5 + wallPen;
     prevH = nh;
@@ -409,29 +568,85 @@ inline std::vector<Coord> buildGabrielyRimonMSTTour(const FieldGrid& grid,
       hasRem = true;
     }
   }
-  auto remTour = hasRem ? buildBCDDecomposition(grid, remOwner, uavIdx, dockCenter, crossHoriz) : std::vector<Coord>{};
-  std::vector<std::vector<Coord>> chunks = std::move(stcLoops);
-  if (!remTour.empty()) chunks.push_back(std::move(remTour));
+  int remV = 0, remH = 0;
+  for (int y = 0; y < GRID_H; ++y) {
+    for (int x = 0; x < GRID_W; ++x) {
+      int idx = FieldGrid::index(x, y);
+      if (remOwner[idx] != uavIdx) continue;
+      if (y + 1 < GRID_H && remOwner[FieldGrid::index(x, y + 1)] == uavIdx) remV++;
+      if (x + 1 < GRID_W && remOwner[FieldGrid::index(x + 1, y)] == uavIdx) remH++;
+    }
+  }
+  auto remTour = hasRem ? buildBCDDecomposition(grid, remOwner, uavIdx, dockCenter, remV >= remH ? true : crossHoriz) : std::vector<Coord>{};
+  struct Chunk { std::vector<Coord> pts; bool isCycle; };
+  std::vector<Chunk> chunks;
+  for (auto& l : stcLoops) {
+    bool cyc = l.size() >= 4 && (std::abs(l.front().x - l.back().x) + std::abs(l.front().y - l.back().y)) == 1;
+    chunks.push_back({std::move(l), cyc});
+  }
+  if (!remTour.empty()) chunks.push_back({std::move(remTour), false});
   if (chunks.empty()) return {};
 
   std::vector<uint8_t> usedC(chunks.size(), 0);
   std::vector<Coord> finalTour;
   Coord cur = dockCenter;
+  std::array<uint8_t, TOTAL_CELLS> bfsV;
+  std::array<int16_t, TOTAL_CELLS> bfsD;
+  std::array<int16_t, TOTAL_CELLS * 2> bfsQ;
   for (size_t step = 0; step < chunks.size(); ++step) {
+    bfsV.fill(0);
+    bfsD.fill(10000);
+    int bh = 0, bt = 0;
+    int sIdx = FieldGrid::index(cur.x, cur.y);
+    bfsV[sIdx] = 1;
+    bfsD[sIdx] = 0;
+    bfsQ[bt++] = static_cast<int16_t>(cur.x);
+    bfsQ[bt++] = static_cast<int16_t>(cur.y);
+    while (bh < bt) {
+      int qx = bfsQ[bh++], qy = bfsQ[bh++];
+      int16_t nd = bfsD[FieldGrid::index(qx, qy)] + 1;
+      for (int d = 0; d < 4; ++d) {
+        int nx = qx + DX[d], ny = qy + DY[d];
+        if (grid.isTraversable(nx, ny)) {
+          int nIdx = FieldGrid::index(nx, ny);
+          if (!bfsV[nIdx]) {
+            bfsV[nIdx] = 1;
+            bfsD[nIdx] = nd;
+            bfsQ[bt++] = static_cast<int16_t>(nx);
+            bfsQ[bt++] = static_cast<int16_t>(ny);
+          }
+        }
+      }
+    }
+
     int bestC = -1;
     bool bestRev = false;
+    size_t bestShift = 0;
     int bestD = 1000000;
     for (size_t i = 0; i < chunks.size(); ++i) {
       if (usedC[i]) continue;
-      int ds = std::abs(chunks[i].front().x - cur.x) + std::abs(chunks[i].front().y - cur.y);
-      int de = std::abs(chunks[i].back().x - cur.x) + std::abs(chunks[i].back().y - cur.y);
-      if (ds < bestD) { bestD = ds; bestC = static_cast<int>(i); bestRev = false; }
-      if (de < bestD) { bestD = de; bestC = static_cast<int>(i); bestRev = true; }
+      const auto& c = chunks[i].pts;
+      if (chunks[i].isCycle) {
+        for (size_t k = 0; k < c.size(); ++k) {
+          int d = bfsD[FieldGrid::index(c[k].x, c[k].y)];
+          if (d < bestD) { bestD = d; bestC = static_cast<int>(i); bestShift = k; bestRev = false; }
+        }
+      } else {
+        int ds = bfsD[FieldGrid::index(c.front().x, c.front().y)];
+        int de = bfsD[FieldGrid::index(c.back().x, c.back().y)];
+        if (ds < bestD) { bestD = ds; bestC = static_cast<int>(i); bestShift = 0; bestRev = false; }
+        if (de < bestD) { bestD = de; bestC = static_cast<int>(i); bestShift = 0; bestRev = true; }
+      }
     }
     if (bestC == -1) break;
     usedC[bestC] = 1;
-    if (bestRev) std::reverse(chunks[bestC].begin(), chunks[bestC].end());
-    finalTour.insert(finalTour.end(), chunks[bestC].begin(), chunks[bestC].end());
+    auto& raw = chunks[bestC].pts;
+    if (chunks[bestC].isCycle && bestShift > 0) {
+      std::rotate(raw.begin(), raw.begin() + bestShift, raw.end());
+    } else if (bestRev) {
+      std::reverse(raw.begin(), raw.end());
+    }
+    finalTour.insert(finalTour.end(), raw.begin(), raw.end());
     cur = finalTour.back();
   }
   return finalTour;
@@ -514,93 +729,120 @@ inline std::vector<Coord> buildWindAlignedStripTour(const FieldGrid& grid,
 
   if (strips.empty()) return {};
 
-  // Outward-Inward Chaining with BFS wall-avoidance
-  std::vector<uint8_t> used(strips.size(), 0);
-  int firstIdx = 0;
-  bool firstRev = false;
-  int maxDockDist = -1;
-  for (size_t i = 0; i < strips.size(); ++i) {
-    int d1 = std::abs(strips[i].start.x - dockCenter.x) + std::abs(strips[i].start.y - dockCenter.y);
-    int d2 = std::abs(strips[i].end.x - dockCenter.x) + std::abs(strips[i].end.y - dockCenter.y);
-    if (d1 > maxDockDist) { maxDockDist = d1; firstIdx = static_cast<int>(i); firstRev = false; }
-    if (d2 > maxDockDist) { maxDockDist = d2; firstIdx = static_cast<int>(i); firstRev = true; }
-  }
-
-  std::vector<Coord> stripWaypoints;
-  used[firstIdx] = 1;
-  if (firstRev) std::reverse(strips[firstIdx].cells.begin(), strips[firstIdx].cells.end());
-  stripWaypoints.insert(stripWaypoints.end(), strips[firstIdx].cells.begin(), strips[firstIdx].cells.end());
-  Coord cur = stripWaypoints.back();
-
-  std::vector<std::vector<std::pair<int, bool>>> endpointMap(TOTAL_CELLS);
-  for (size_t i = 0; i < strips.size(); ++i) {
-    endpointMap[FieldGrid::index(strips[i].start.x, strips[i].start.y)].push_back({static_cast<int>(i), false});
-    endpointMap[FieldGrid::index(strips[i].end.x, strips[i].end.y)].push_back({static_cast<int>(i), true});
-  }
-
-  std::array<uint8_t, TOTAL_CELLS> bfsVis;
-  std::array<int16_t, TOTAL_CELLS * 2> bfsQ;
-
-  for (size_t step = 1; step < strips.size(); ++step) {
-    int bestIdx = -1;
-    bool bestRev = false;
-    int bestScore = 1000000;
+  auto buildNearestChain = [&](bool startOutward) {
+    std::vector<uint8_t> used(strips.size(), 0);
+    std::vector<Coord> pts;
+    int firstIdx = 0;
+    bool firstRev = false;
+    double bestMetric = startOutward ? -1.0 : 1e12;
     for (size_t i = 0; i < strips.size(); ++i) {
-      if (used[i]) continue;
-      int d1 = std::abs(strips[i].start.x - cur.x) + std::abs(strips[i].start.y - cur.y);
-      int d2 = std::abs(strips[i].end.x - cur.x) + std::abs(strips[i].end.y - cur.y);
-      if (d1 < bestScore) { bestScore = d1; bestIdx = static_cast<int>(i); bestRev = false; }
-      if (d2 < bestScore) { bestScore = d2; bestIdx = static_cast<int>(i); bestRev = true; }
+      double d1 = std::abs(strips[i].start.x - dockCenter.x) + std::abs(strips[i].start.y - dockCenter.y);
+      double d2 = std::abs(strips[i].end.x - dockCenter.x) + std::abs(strips[i].end.y - dockCenter.y);
+      if (startOutward) {
+        if (d1 > bestMetric) { bestMetric = d1; firstIdx = static_cast<int>(i); firstRev = false; }
+        if (d2 > bestMetric) { bestMetric = d2; firstIdx = static_cast<int>(i); firstRev = true; }
+      } else {
+        double prioB = strips[i].prioritySum > static_cast<int>(strips[i].cells.size()) ? 2.5 : 0.0;
+        if (d1 - prioB < bestMetric) { bestMetric = d1 - prioB; firstIdx = static_cast<int>(i); firstRev = false; }
+        if (d2 - prioB < bestMetric) { bestMetric = d2 - prioB; firstIdx = static_cast<int>(i); firstRev = true; }
+      }
     }
 
-    if (bestScore > 2) {
-      bfsVis.fill(0);
-      int h = 0, t = 0;
-      bfsVis[FieldGrid::index(cur.x, cur.y)] = 1;
-      bfsQ[t++] = static_cast<int16_t>(cur.x);
-      bfsQ[t++] = static_cast<int16_t>(cur.y);
-      bool found = false;
-      while (h < t && !found) {
-        int cx = bfsQ[h++], cy = bfsQ[h++];
-        const auto& cands = endpointMap[FieldGrid::index(cx, cy)];
-        for (const auto& c : cands) {
-          if (!used[c.first]) {
-            bestIdx = c.first;
-            bestRev = c.second;
-            found = true;
-            break;
+    used[firstIdx] = 1;
+    if (firstRev) {
+      for (int k = static_cast<int>(strips[firstIdx].cells.size()) - 1; k >= 0; --k) {
+        pts.push_back(strips[firstIdx].cells[k]);
+      }
+    } else {
+      pts.insert(pts.end(), strips[firstIdx].cells.begin(), strips[firstIdx].cells.end());
+    }
+    Coord cur = pts.back();
+
+    std::vector<std::vector<std::pair<int, bool>>> endpointMap(TOTAL_CELLS);
+    for (size_t i = 0; i < strips.size(); ++i) {
+      endpointMap[FieldGrid::index(strips[i].start.x, strips[i].start.y)].push_back({static_cast<int>(i), false});
+      endpointMap[FieldGrid::index(strips[i].end.x, strips[i].end.y)].push_back({static_cast<int>(i), true});
+    }
+
+    std::array<uint8_t, TOTAL_CELLS> bfsVis;
+    std::array<int16_t, TOTAL_CELLS * 2> bfsQ;
+
+    auto has2Step = [&](Coord a, Coord b) {
+      int d = std::abs(a.x - b.x) + std::abs(a.y - b.y);
+      if (d <= 1) return true;
+      if (d > 2) return false;
+      if (a.x == b.x) return grid.isTraversable(a.x, (a.y + b.y) >> 1);
+      if (a.y == b.y) return grid.isTraversable((a.x + b.x) >> 1, a.y);
+      return grid.isTraversable(a.x, b.y) || grid.isTraversable(b.x, a.y);
+    };
+
+    for (size_t step = 1; step < strips.size(); ++step) {
+      int bestIdx = -1;
+      bool bestRev = false;
+      int bestScore = 1000000;
+      for (size_t i = 0; i < strips.size(); ++i) {
+        if (used[i]) continue;
+        int d1 = std::abs(strips[i].start.x - cur.x) + std::abs(strips[i].start.y - cur.y);
+        int d2 = std::abs(strips[i].end.x - cur.x) + std::abs(strips[i].end.y - cur.y);
+        int p1 = d1 <= 2 ? (has2Step(cur, strips[i].start) ? d1 : d1 + 4)
+                         : ((d1 <= 12 && hasClearLPath(grid, cur, strips[i].start)) ? d1 : d1 + 8);
+        int p2 = d2 <= 2 ? (has2Step(cur, strips[i].end) ? d2 : d2 + 4)
+                         : ((d2 <= 12 && hasClearLPath(grid, cur, strips[i].end)) ? d2 : d2 + 8);
+        if (p1 < bestScore) { bestScore = p1; bestIdx = static_cast<int>(i); bestRev = false; }
+        if (p2 < bestScore) { bestScore = p2; bestIdx = static_cast<int>(i); bestRev = true; }
+      }
+
+      if (bestScore > 2) {
+        bfsVis.fill(0);
+        int h = 0, t = 0;
+        bfsVis[FieldGrid::index(cur.x, cur.y)] = 1;
+        bfsQ[t++] = static_cast<int16_t>(cur.x);
+        bfsQ[t++] = static_cast<int16_t>(cur.y);
+        bool found = false;
+        while (h < t && !found) {
+          int cx = bfsQ[h++], cy = bfsQ[h++];
+          for (const auto& c : endpointMap[FieldGrid::index(cx, cy)]) {
+            if (!used[c.first]) { bestIdx = c.first; bestRev = c.second; found = true; break; }
           }
-        }
-        if (found) break;
-        for (int d = 0; d < 4; ++d) {
-          int nx = cx + DX[d], ny = cy + DY[d];
-          if (grid.isTraversable(nx, ny)) {
-            int nIdx = FieldGrid::index(nx, ny);
-            if (!bfsVis[nIdx]) {
-              bfsVis[nIdx] = 1;
-              bfsQ[t++] = static_cast<int16_t>(nx);
-              bfsQ[t++] = static_cast<int16_t>(ny);
+          if (found) break;
+          for (int d = 0; d < 4; ++d) {
+            int nx = cx + DX[d], ny = cy + DY[d];
+            if (grid.isTraversable(nx, ny)) {
+              int nIdx = FieldGrid::index(nx, ny);
+              if (!bfsVis[nIdx]) { bfsVis[nIdx] = 1; bfsQ[t++] = static_cast<int16_t>(nx); bfsQ[t++] = static_cast<int16_t>(ny); }
             }
           }
         }
       }
+      if (bestIdx == -1) break;
+      used[bestIdx] = 1;
+      if (bestRev) {
+        for (int k = static_cast<int>(strips[bestIdx].cells.size()) - 1; k >= 0; --k) {
+          pts.push_back(strips[bestIdx].cells[k]);
+        }
+      } else {
+        pts.insert(pts.end(), strips[bestIdx].cells.begin(), strips[bestIdx].cells.end());
+      }
+      cur = pts.back();
     }
+    return pts;
+  };
 
-    if (bestIdx == -1) break;
-    used[bestIdx] = 1;
-    if (bestRev) std::reverse(strips[bestIdx].cells.begin(), strips[bestIdx].cells.end());
-    stripWaypoints.insert(stripWaypoints.end(), strips[bestIdx].cells.begin(), strips[bestIdx].cells.end());
-    cur = stripWaypoints.back();
+  size_t totalCells = 0;
+  for (const auto& s : strips) totalCells += s.cells.size();
+  std::vector<std::vector<Coord>> cands = {
+      buildNearestChain(false),
+      buildNearestChain(true),
+      buildGabrielyRimonMSTTour(grid, owner, uavIdx, dockCenter, wind),
+  };
+  std::vector<Coord> best;
+  double bestScore = 1e12;
+  for (auto& c : cands) {
+    if (c.empty() || c.size() != totalCells) continue;
+    double sc = estimateCompactTourScore(grid, c, dockCenter, wind);
+    if (sc < bestScore) { bestScore = sc; best = std::move(c); }
   }
-
-  auto mstTour = buildGabrielyRimonMSTTour(grid, owner, uavIdx, dockCenter, wind);
-  if (mstTour.size() == stripWaypoints.size() && !mstTour.empty()) {
-    if (estimateCompactTourScore(grid, mstTour, dockCenter, wind) <
-        estimateCompactTourScore(grid, stripWaypoints, dockCenter, wind)) {
-      return mstTour;
-    }
-  }
-  return stripWaypoints;
+  return best.empty() ? cands[0] : best;
 }
 
 inline std::vector<Coord> buildSimpleBoustrophedonTour(const FieldGrid& grid,
@@ -609,6 +851,7 @@ inline std::vector<Coord> buildSimpleBoustrophedonTour(const FieldGrid& grid,
                                                        Coord dockCenter,
                                                        const WindConfig& wind = {EAST, 0.3}) {
   std::vector<std::vector<Coord>> cands = {
+      buildDivideAndConquerRows(grid, owner, uavIdx, dockCenter),
       buildBCDDecomposition(grid, owner, uavIdx, dockCenter, true),
       buildBCDDecomposition(grid, owner, uavIdx, dockCenter, false),
       buildSimpleSerpentineSlice(grid, owner, uavIdx, dockCenter, true),
@@ -633,36 +876,349 @@ inline std::vector<Coord> buildSA2OptVRATour(const FieldGrid& grid,
                                              Coord dockCenter,
                                              const EnergyConfig& cfg,
                                              const WindConfig& wind) {
-  auto candBoust = buildSimpleBoustrophedonTour(grid, owner, uavIdx, dockCenter, wind);
-  auto candStc = buildWindAlignedStripTour(grid, owner, uavIdx, dockCenter, wind);
-  if (candBoust.empty()) return candStc;
-  if (candStc.empty()) return candBoust;
+  auto collectStrips = [&](bool vert) {
+    std::vector<CropStrip> res;
+    if (vert) {
+      for (int x = 0; x < GRID_W; ++x) {
+        int y = 0;
+        while (y < GRID_H) {
+          if (owner[FieldGrid::index(x, y)] == uavIdx && grid.get(x, y) == UNCOV_CROP) {
+            CropStrip s;
+            while (y < GRID_H && owner[FieldGrid::index(x, y)] == uavIdx && grid.get(x, y) == UNCOV_CROP) {
+              s.cells.push_back({x, y});
+              y++;
+            }
+            s.start = s.cells.front();
+            s.end = s.cells.back();
+            res.push_back(std::move(s));
+          } else { y++; }
+        }
+      }
+    } else {
+      for (int y = 0; y < GRID_H; ++y) {
+        int x = 0;
+        while (x < GRID_W) {
+          if (owner[FieldGrid::index(x, y)] == uavIdx && grid.get(x, y) == UNCOV_CROP) {
+            CropStrip s;
+            while (x < GRID_W && owner[FieldGrid::index(x, y)] == uavIdx && grid.get(x, y) == UNCOV_CROP) {
+              s.cells.push_back({x, y});
+              x++;
+            }
+            s.start = s.cells.front();
+            s.end = s.cells.back();
+            res.push_back(std::move(s));
+          } else { x++; }
+        }
+      }
+    }
+    return res;
+  };
 
-  auto evalPts = [&](const std::vector<Coord>& pts) {
+  int maxElev = 0;
+  for (int i = 0; i < TOTAL_CELLS; ++i) {
+    if (owner[i] == uavIdx && grid.cells[i] == UNCOV_CROP) {
+      if (grid.elevation[i] > maxElev) maxElev = grid.elevation[i];
+    }
+  }
+
+  auto collectIsoContour = [&]() {
+    std::array<uint8_t, TOTAL_CELLS> taken;
+    taken.fill(0);
+    std::vector<CropStrip> res;
+    for (int elev = maxElev; elev >= 0; --elev) {
+      while (true) {
+        std::vector<Coord> bestRun;
+        for (int y = 0; y < GRID_H; ++y) {
+          int x = 0;
+          while (x < GRID_W) {
+            int idx = FieldGrid::index(x, y);
+            if (!taken[idx] && owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP && grid.elevation[idx] == elev) {
+              std::vector<Coord> run;
+              while (x < GRID_W && !taken[FieldGrid::index(x, y)] && owner[FieldGrid::index(x, y)] == uavIdx &&
+                     grid.cells[FieldGrid::index(x, y)] == UNCOV_CROP && grid.elevation[FieldGrid::index(x, y)] == elev) {
+                run.push_back({x, y});
+                x++;
+              }
+              if (run.size() > bestRun.size()) bestRun = std::move(run);
+            } else { x++; }
+          }
+        }
+        for (int x = 0; x < GRID_W; ++x) {
+          int y = 0;
+          while (y < GRID_H) {
+            int idx = FieldGrid::index(x, y);
+            if (!taken[idx] && owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP && grid.elevation[idx] == elev) {
+              std::vector<Coord> run;
+              while (y < GRID_H && !taken[FieldGrid::index(x, y)] && owner[FieldGrid::index(x, y)] == uavIdx &&
+                     grid.cells[FieldGrid::index(x, y)] == UNCOV_CROP && grid.elevation[FieldGrid::index(x, y)] == elev) {
+                run.push_back({x, y});
+                y++;
+              }
+              if (run.size() > bestRun.size()) bestRun = std::move(run);
+            } else { y++; }
+          }
+        }
+        if (bestRun.empty()) break;
+        for (const auto& c : bestRun) taken[FieldGrid::index(c.x, c.y)] = 1;
+        CropStrip st;
+        st.start = bestRun.front();
+        st.end = bestRun.back();
+        st.cells = std::move(bestRun);
+        res.push_back(std::move(st));
+      }
+    }
+    return res;
+  };
+
+  auto vertS = collectStrips(true);
+  auto horizS = collectStrips(false);
+  if (vertS.empty()) return {};
+  auto isoS = maxElev >= 2 ? collectIsoContour() : std::vector<CropStrip>{};
+
+  auto solveStrips = [&](const std::vector<CropStrip>& strips) -> std::pair<std::vector<Coord>, double> {
+    if (strips.empty()) return {{}, 1e12};
+    if (strips.size() == 1) return {strips[0].cells, 0.0};
+
+  int N = static_cast<int>(strips.size());
+  auto stripDist = [&](int i, int j) {
+    const auto& a = strips[i];
+    const auto& b = strips[j];
+    Coord pA[2] = {a.start, a.end};
+    Coord pB[2] = {b.start, b.end};
+    double best = 1e12;
+    for (const auto& pa : pA) {
+      for (const auto& pb : pB) {
+        double d = std::abs(pa.x - pb.x) + std::abs(pa.y - pb.y);
+        int dz = std::abs(grid.elevation[FieldGrid::index(pa.x, pa.y)] -
+                          grid.elevation[FieldGrid::index(pb.x, pb.y)]);
+        double obsP = (d > 2.0 && d <= 12.0 && !hasClearLPath(grid, pa, pb)) ? 6.0 : 0.0;
+        best = std::min(best, d + dz * cfg.slopeClimbEnergy * 2.5 + obsP);
+      }
+    }
+    return best;
+  };
+
+  int rootIdx = 0;
+  double bestRootSc = 1e12;
+  for (int i = 0; i < N; ++i) {
+    double dDock = std::min(std::abs(strips[i].start.x - dockCenter.x) + std::abs(strips[i].start.y - dockCenter.y),
+                            std::abs(strips[i].end.x - dockCenter.x) + std::abs(strips[i].end.y - dockCenter.y));
+    double avgE = 0.0;
+    int demS = 0;
+    for (const auto& c : strips[i].cells) {
+      avgE += grid.elevation[FieldGrid::index(c.x, c.y)];
+      demS += std::max(1, static_cast<int>(grid.demand[FieldGrid::index(c.x, c.y)]));
+    }
+    avgE /= std::max<size_t>(1, strips[i].cells.size());
+    double sc = dDock + avgE * cfg.slopeClimbEnergy * 1.6 - (demS > static_cast<int>(strips[i].cells.size()) ? 2.0 : 0.0);
+    if (sc < bestRootSc) { bestRootSc = sc; rootIdx = i; }
+  }
+
+  std::vector<uint8_t> inMST(N, 0);
+  std::vector<std::vector<int>> multiAdj(N);
+  inMST[rootIdx] = 1;
+  for (int step = 1; step < N; ++step) {
+    int bu = -1, bv = -1;
+    double bw = 1e12;
+    for (int u = 0; u < N; ++u) {
+      if (!inMST[u]) continue;
+      for (int v = 0; v < N; ++v) {
+        if (inMST[v]) continue;
+        double w = stripDist(u, v);
+        if (w < bw) { bw = w; bu = u; bv = v; }
+      }
+    }
+    if (bv == -1) break;
+    inMST[bv] = 1;
+    multiAdj[bu].push_back(bv);
+    multiAdj[bv].push_back(bu);
+  }
+
+  std::vector<int> oddNodes;
+  for (int i = 0; i < N; ++i) {
+    if (multiAdj[i].size() & 1) oddNodes.push_back(i);
+  }
+  std::vector<uint8_t> matched(N, 0);
+  for (size_t idx = 0; idx < oddNodes.size(); ++idx) {
+    int u = oddNodes[idx];
+    if (matched[u]) continue;
+    int bestV = -1;
+    double bestW = 1e12;
+    for (size_t jdx = idx + 1; jdx < oddNodes.size(); ++jdx) {
+      int v = oddNodes[jdx];
+      if (matched[v]) continue;
+      double w = stripDist(u, v);
+      if (w < bestW) { bestW = w; bestV = v; }
+    }
+    if (bestV != -1) {
+      matched[u] = 1;
+      matched[bestV] = 1;
+      multiAdj[u].push_back(bestV);
+      multiAdj[bestV].push_back(u);
+    }
+  }
+
+  std::vector<uint8_t> seen(N, 0);
+  std::vector<int> order;
+  std::vector<int> dfs = {rootIdx};
+  while (!dfs.empty()) {
+    int u = dfs.back();
+    dfs.pop_back();
+    if (seen[u]) continue;
+    seen[u] = 1;
+    order.push_back(u);
+    auto nbrs = multiAdj[u];
+    std::sort(nbrs.begin(), nbrs.end(), [&](int a, int b) { return stripDist(u, a) > stripDist(u, b); });
+    for (int v : nbrs) { if (!seen[v]) dfs.push_back(v); }
+  }
+  for (int i = 0; i < N; ++i) { if (!seen[i]) order.push_back(i); }
+
+  std::vector<uint8_t> rev(N, 0);
+  Coord anchor = dockCenter;
+  for (int k = 0; k < N; ++k) {
+    const auto& st = strips[order[k]];
+    int aElev = grid.elevation[FieldGrid::index(anchor.x, anchor.y)];
+    double dS = std::abs(st.start.x - anchor.x) + std::abs(st.start.y - anchor.y) +
+                std::max(0, grid.elevation[FieldGrid::index(st.start.x, st.start.y)] - aElev) * cfg.slopeClimbEnergy * 1.5;
+    double dE = std::abs(st.end.x - anchor.x) + std::abs(st.end.y - anchor.y) +
+                std::max(0, grid.elevation[FieldGrid::index(st.end.x, st.end.y)] - aElev) * cfg.slopeClimbEnergy * 1.5;
+    rev[k] = (dE < dS) ? 1 : 0;
+    anchor = rev[k] ? st.start : st.end;
+  }
+
+  auto evalTour = [&](const std::vector<int>& ord, const std::vector<uint8_t>& rv) {
+    const uint8_t initHeads[4] = {EAST, SOUTH, NORTH, WEST};
     double cost = 0.0;
     Coord prev = dockCenter;
-    uint8_t prevH = EAST;
+    uint8_t prevH = initHeads[uavIdx % 4];
     double tank = cfg.tankCapacity;
     double maxT = std::max(1, cfg.tankCapacity);
-    for (const auto& p : pts) {
-      int dist = std::abs(p.x - prev.x) + std::abs(p.y - prev.y);
-      int dx = (p.x > prev.x) ? 1 : (p.x < prev.x ? -1 : 0);
-      int dy = (p.y > prev.y) ? 1 : (p.y < prev.y ? -1 : 0);
-      uint8_t nh = (dx == 1) ? EAST : (dx == -1 ? WEST : (dy == 1 ? SOUTH : NORTH));
-      int turns = countTurns90(prevH, nh);
-      double tr = std::max(0.0, tank / maxT);
-      int pIdx = FieldGrid::index(p.x, p.y);
-      double step = edgeFlightCost(grid.elevation[FieldGrid::index(prev.x, prev.y)],
-                                   grid.elevation[pIdx], prevH, nh, cfg, wind, tr);
-      cost += dist * (step - turns * cfg.turnEnergy) + turns * cfg.turnEnergy;
-      tank -= std::max(1, static_cast<int>(grid.demand[pIdx]));
-      if (tank <= 0) tank = maxT;
-      prev = p;
-      prevH = nh;
+    for (int k = 0; k < N; ++k) {
+      const auto& cells = strips[ord[k]].cells;
+      int len = static_cast<int>(cells.size());
+      for (int i = 0; i < len; ++i) {
+        Coord p = rv[k] ? cells[len - 1 - i] : cells[i];
+        int dist = std::abs(p.x - prev.x) + std::abs(p.y - prev.y);
+        int dx = (p.x > prev.x) ? 1 : (p.x < prev.x ? -1 : 0);
+        int dy = (p.y > prev.y) ? 1 : (p.y < prev.y ? -1 : 0);
+        uint8_t nh = (dx == 1) ? EAST : (dx == -1 ? WEST : (dy == 1 ? SOUTH : NORTH));
+        int turns = (prev.x == dockCenter.x && prev.y == dockCenter.y && k == 0 && i == 0) ? 0 : countTurns90(prevH, nh);
+        int dz = grid.elevation[FieldGrid::index(p.x, p.y)] - grid.elevation[FieldGrid::index(prev.x, prev.y)];
+        double slope = dz > 0 ? dz * cfg.slopeClimbEnergy : -0.15 * cfg.slopeClimbEnergy * std::abs(dz);
+        double tr = std::max(0.0, tank / maxT);
+        double flight = std::max(0.35 * cfg.moveEnergy, cfg.moveEnergy * windMoveMultiplier(nh, wind) + slope);
+        cost += dist * (flight * (1.0 + cfg.payloadWeightFactor * tr)) + turns * cfg.turnEnergy;
+        tank -= std::max(0.5, grid.getDosage(FieldGrid::index(p.x, p.y)));
+        if (tank <= 0.0) tank = maxT;
+        prev = p;
+        prevH = nh;
+      }
     }
     return cost;
   };
-  return evalPts(candBoust) <= evalPts(candStc) ? candBoust : candStc;
+
+  std::vector<int> gOrder;
+  std::vector<uint8_t> gRev;
+  std::vector<uint8_t> gUsed(N, 0);
+  gUsed[rootIdx] = 1;
+  gOrder.push_back(rootIdx);
+  bool gStartRev = (std::abs(strips[rootIdx].end.x - dockCenter.x) + std::abs(strips[rootIdx].end.y - dockCenter.y)) <
+                   (std::abs(strips[rootIdx].start.x - dockCenter.x) + std::abs(strips[rootIdx].start.y - dockCenter.y));
+  gRev.push_back(gStartRev ? 1 : 0);
+  Coord gPt = gStartRev ? strips[rootIdx].start : strips[rootIdx].end;
+  for (int s = 1; s < N; ++s) {
+    int bestI = -1;
+    uint8_t bestR = 0;
+    double bestSc = 1e12;
+    int gElev = grid.elevation[FieldGrid::index(gPt.x, gPt.y)];
+    for (int i = 0; i < N; ++i) {
+      if (gUsed[i]) continue;
+      const auto& st = strips[i];
+      double ds = std::abs(st.start.x - gPt.x) + std::abs(st.start.y - gPt.y) +
+                  std::max(0, static_cast<int>(grid.elevation[FieldGrid::index(st.start.x, st.start.y)]) - gElev) * cfg.slopeClimbEnergy * 1.5;
+      double de = std::abs(st.end.x - gPt.x) + std::abs(st.end.y - gPt.y) +
+                  std::max(0, static_cast<int>(grid.elevation[FieldGrid::index(st.end.x, st.end.y)]) - gElev) * cfg.slopeClimbEnergy * 1.5;
+      if (ds < bestSc) { bestSc = ds; bestI = i; bestR = 0; }
+      if (de < bestSc) { bestSc = de; bestI = i; bestR = 1; }
+    }
+    if (bestI == -1) break;
+    gUsed[bestI] = 1;
+    gOrder.push_back(bestI);
+    gRev.push_back(bestR);
+    gPt = bestR ? strips[bestI].start : strips[bestI].end;
+  }
+
+  std::vector<int> bestOrder = order;
+  std::vector<uint8_t> bestRev = rev;
+  double bestCost = evalTour(bestOrder, bestRev);
+  double greedyCost = evalTour(gOrder, gRev);
+  if (greedyCost < bestCost) {
+    bestCost = greedyCost;
+    bestOrder = gOrder;
+    bestRev = gRev;
+  }
+  std::vector<int> monoAsc(N), monoDesc(N);
+  for (int i = 0; i < N; ++i) { monoAsc[i] = i; monoDesc[i] = N - 1 - i; }
+  for (const auto& mOrd : {monoAsc, monoDesc}) {
+    std::vector<uint8_t> mRev(N, 0);
+    Coord pt = dockCenter;
+    for (int k = 0; k < N; ++k) {
+      const auto& st = strips[mOrd[k]];
+      int dS = std::abs(st.start.x - pt.x) + std::abs(st.start.y - pt.y);
+      int dE = std::abs(st.end.x - pt.x) + std::abs(st.end.y - pt.y);
+      mRev[k] = (dE < dS) ? 1 : 0;
+      pt = mRev[k] ? st.start : st.end;
+    }
+    double mCost = evalTour(mOrd, mRev);
+    if (mCost < bestCost) { bestCost = mCost; bestOrder = mOrd; bestRev = mRev; }
+  }
+  for (int pass = 0; pass < 3; ++pass) {
+    bool improved = false;
+    for (int i = 0; i < N; ++i) {
+      auto candR = bestRev;
+      candR[i] ^= 1;
+      double rc = evalTour(bestOrder, candR);
+      if (rc + 1e-6 < bestCost) { bestCost = rc; bestRev = candR; improved = true; }
+      int maxJ = N <= 24 ? N - 1 : std::min(N - 1, i + 8);
+      for (int j = i + 1; j <= maxJ; ++j) {
+        auto cO = bestOrder;
+        auto cR = bestRev;
+        int l = i, r = j;
+        while (l < r) {
+          std::swap(cO[l], cO[r]);
+          uint8_t tmp = cR[l];
+          cR[l] = cR[r] ^ 1;
+          cR[r] = tmp ^ 1;
+          l++; r--;
+        }
+        if (l == r) cR[l] ^= 1;
+        double sc = evalTour(cO, cR);
+        if (sc + 1e-6 < bestCost) { bestCost = sc; bestOrder = cO; bestRev = cR; improved = true; }
+      }
+    }
+    if (!improved) break;
+  }
+
+  std::vector<Coord> finalPts;
+  for (int k = 0; k < N; ++k) {
+    const auto& cells = strips[bestOrder[k]].cells;
+    if (bestRev[k]) {
+      for (int i = static_cast<int>(cells.size()) - 1; i >= 0; --i) finalPts.push_back(cells[i]);
+    } else {
+      finalPts.insert(finalPts.end(), cells.begin(), cells.end());
+    }
+  }
+  return {finalPts, bestCost};
+  };
+
+  auto bestRes = solveStrips(vertS);
+  auto hRes = solveStrips(horizS);
+  if (hRes.second < bestRes.second || bestRes.first.empty()) bestRes = std::move(hRes);
+  if (!isoS.empty() && isoS.size() <= 45) {
+    auto iRes = solveStrips(isoS);
+    if (iRes.second < bestRes.second) bestRes = std::move(iRes);
+  }
+  return bestRes.first;
 }
 
 inline Coord findClosestUncoveredBFS(const FieldGrid& grid,
@@ -727,9 +1283,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       0 < fleetSize, 1 < fleetSize, 2 < fleetSize, 3 < fleetSize}};
 
   std::array<int8_t, TOTAL_CELLS> owner;
-  if (opts.algorithm == PROPOSED_FLOW_STC_V3 ||
-      opts.algorithm == SA_2OPT_VRA ||
-      opts.algorithm == BOUSTROPHEDON_SWEEP) {
+  if (opts.algorithm == PROPOSED_FLOW_STC_V3) {
     owner = assignFlowBalancedSectors(grid, activeUavs);
   } else {
     owner = assignVoronoiSectors(grid, activeUavs);
@@ -757,26 +1311,29 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
   };
 
   const uint8_t initHeadings[4] = {EAST, SOUTH, NORTH, WEST};
+  int dockCount = std::max(1, std::min(4, grid.activeDockCount));
   std::vector<UAV> uavs(fleetSize);
   for (int i = 0; i < fleetSize; ++i) {
+    int dockIdx = i % dockCount;
+    Coord startCenter = hubs[dockIdx].center;
     uavs[i].id = i;
-    uavs[i].x = hubs[i].center.x;
-    uavs[i].y = hubs[i].center.y;
+    uavs[i].x = startCenter.x;
+    uavs[i].y = startCenter.y;
     uavs[i].heading = initHeadings[i];
     uavs[i].battery = cfg.batteryCapacity;
     uavs[i].tank = cfg.tankCapacity;
     uavs[i].status = totalCrop == 0 ? COMPLETED : COVERING;
-    uavs[i].targetDock = i;
+    uavs[i].targetDock = dockIdx;
     uavs[i].dfsStack.push_back(FieldGrid::index(uavs[i].x, uavs[i].y));
 
     if (opts.algorithm == PROPOSED_FLOW_STC_V3) {
-      uavs[i].waypoints = buildWindAlignedStripTour(grid, owner, i, hubs[i].center, wind);
+      uavs[i].waypoints = buildWindAlignedStripTour(grid, owner, i, startCenter, wind);
     } else if (opts.algorithm == BOUSTROPHEDON_SWEEP) {
-      uavs[i].waypoints = buildSimpleBoustrophedonTour(grid, owner, i, hubs[i].center, wind);
+      uavs[i].waypoints = buildSimpleBoustrophedonTour(grid, owner, i, startCenter, wind);
     } else if (opts.algorithm == DP_HELD_KARP) {
-      uavs[i].waypoints = buildHeldKarpClusterTour(grid, owner, i, hubs[i].center, cfg, wind);
+      uavs[i].waypoints = buildHeldKarpClusterTour(grid, owner, i, startCenter, cfg, wind);
     } else if (opts.algorithm == SA_2OPT_VRA) {
-      uavs[i].waypoints = buildSA2OptVRATour(grid, owner, i, hubs[i].center, cfg, wind);
+      uavs[i].waypoints = buildSA2OptVRATour(grid, owner, i, startCenter, cfg, wind);
     }
   }
 
@@ -841,13 +1398,14 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
                            const std::array<std::vector<std::pair<int, int>>, 4>& dockIntervals,
                            int currentTick) -> std::vector<Coord> {
     if (opts.algorithm == GREEDY_BASELINE) {
-      auto p = findShortestPathBFS(grid, {u.x, u.y}, hubs[u.id].center);
-      u.targetDock = u.id;
+      int homeDock = u.id % dockCount;
+      auto p = findShortestPathBFS(grid, {u.x, u.y}, hubs[homeDock].center);
+      u.targetDock = homeDock;
       return p.path;
     }
     PathResult best;
     double bestScore = 1e12;
-    for (int d = 0; d < 4; ++d) {
+    for (int d = 0; d < dockCount; ++d) {
       auto p = findWindTurnPathAStar(grid, {u.x, u.y}, u.heading, hubs[d].center, cfg, wind);
       if (p.path.empty()) continue;
       double queuePenalty = 0.0;
@@ -889,9 +1447,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       activeUavs[opts.faultUavId] = false;
       uavs[opts.faultUavId].status = FAULTED;
       uavs[opts.faultUavId].plannedPath.clear();
-      if (opts.algorithm == PROPOSED_FLOW_STC_V3 ||
-          opts.algorithm == BOUSTROPHEDON_SWEEP ||
-          opts.algorithm == SA_2OPT_VRA) {
+      if (opts.algorithm == PROPOSED_FLOW_STC_V3) {
         owner = assignFlowBalancedSectors(grid, activeUavs);
       } else {
         owner = assignVoronoiSectors(grid, activeUavs);

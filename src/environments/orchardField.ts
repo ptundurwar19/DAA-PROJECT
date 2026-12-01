@@ -27,8 +27,8 @@ export interface OrchardFieldOptions {
 export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGrid {
   const {
     seed,
-    rowSpacing = 3,
-    passageFrequency = 0.35,
+    rowSpacing = 4,
+    passageFrequency = 0.25,
     barrierClusters = 2,
     withHotspots = true,
     customDocks,
@@ -65,10 +65,10 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
     return x >= halfW - 2 || y >= halfH - 2;
   };
 
-  // 2. Generate structured orchard rows
-  // Alternating tree hedgerows and spray alleys
+  // 2. Generate structured orchard rows starting at y=4 (14 rows = even 2x2 STC alignment)
+  // For rowSpacing = 4: [Tree Hedgerow x=4 | Crop Bed 5-6 | Fallow Tractor Lane x=7 | Tree x=8 ...]
   for (let x = 4; x < halfW - 2; x += rowSpacing) {
-    for (let y = 3; y < halfH - 2; y++) {
+    for (let y = 4; y < halfH - 2; y++) {
       if (isProtectedInQuadrant(x, y) || isArterialCorridor(x, y)) continue;
 
       // Tree line with randomized cross-breezeways
@@ -78,41 +78,38 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
     }
   }
 
-  // 3. Recursive backtracking non-convex canopy/hedgerow pockets
-  // Places connected L/U-shaped non-convex barrier segments in interior sectors, then carves cross-paths
-  const placeNonConvexCluster = (cx: number, cy: number, depth: number) => {
-    if (depth <= 0) return;
-    const dirs: [number, number][] = [
-      [0, -1], [1, 0], [0, 1], [-1, 0]
-    ];
-    const shuffledDirs = rng.shuffle(dirs);
-
-    if (!isProtectedInQuadrant(cx, cy) && !isArterialCorridor(cx, cy)) {
-      setQ(cx, cy, 1);
-    }
-
-    for (const [dx, dy] of shuffledDirs) {
-      const nx = cx + dx;
-      const ny = cy + dy;
-      if (
-        nx >= 6 && nx < halfW - 3 &&
-        ny >= 5 && ny < halfH - 3 &&
-        !isProtectedInQuadrant(nx, ny) &&
-        !isArterialCorridor(nx, ny)
-      ) {
-        if (getQ(nx, ny) === 0 && rng.chance(0.55)) {
-          setQ(nx, ny, 1);
-          placeNonConvexCluster(nx, ny, depth - 1);
-          break; // Grow a single winding non-convex arm per cluster
+  const stamp2x2 = (bx: number, by: number) => {
+    for (let dy = 0; dy < 2; dy++) {
+      for (let dx = 0; dx < 2; dx++) {
+        const px = bx + dx;
+        const py = by + dy;
+        if (
+          px >= 4 && px < halfW - 3 &&
+          py >= 4 && py < halfH - 2 &&
+          !isProtectedInQuadrant(px, py) &&
+          !isArterialCorridor(px, py)
+        ) {
+          setQ(px, py, 1);
         }
       }
     }
   };
 
   for (let c = 0; c < barrierClusters; c++) {
-    const rx = rng.nextInt(6, halfW - 5);
-    const ry = rng.nextInt(5, halfH - 5);
-    placeNonConvexCluster(rx, ry, 4);
+    // Non-convex L/U windbreak clusters snapped to 2x2 bay lattice (ox=1, oy=0)
+    const bayCols = [5, 9, 13];
+    const rx = bayCols[rng.nextInt(0, bayCols.length - 1)];
+    const ry = rng.nextInt(3, 6) * 2;
+    stamp2x2(rx, ry);
+    const armDirs = rng.shuffle<readonly [number, number]>([[0, -2], [0, 2], [2, 0], [-2, 0]]);
+    for (const [adx, ady] of armDirs) {
+      const nx = rx + adx;
+      const ny = ry + ady;
+      if (nx >= 5 && nx < halfW - 4 && ny >= 4 && ny < halfH - 3 && rng.chance(0.55)) {
+        stamp2x2(nx, ny);
+        break;
+      }
+    }
   }
 
   // Ensure every open cell in the quadrant is reachable from arterial corridor (halfW - 1, halfH - 1)
@@ -157,7 +154,20 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
   for (let y = 0; y < halfH; y++) {
     for (let x = 0; x < halfW; x++) {
       const isTree = getQ(x, y) === 1;
-      const val = isTree ? CellType.OBSTACLE : CellType.UNCOV_CROP;
+      // 2-wide orchard crop beds aligned on ox=1 (x=5..6, 9..10, 13..14, 17..18) + FALLOW pruning aisles (x=7, 11, 15) + headlands
+      const isFallowLane =
+        !isTree &&
+        (x < 4 ||
+          y < 2 ||
+          x >= halfW - 1 ||
+          y >= halfH - 2 ||
+          (x >= 4 && (x - 4) % rowSpacing === 0) ||
+          (rowSpacing >= 4 && x >= 4 && x < halfW - 1 && (x - 4) % rowSpacing === 3));
+      const val = isTree
+        ? CellType.OBSTACLE
+        : isFallowLane
+          ? CellType.FALLOW
+          : CellType.UNCOV_CROP;
       const kind = isTree ? ObstacleKind.TREE_CANOPY : undefined;
 
       // Quadrant 1: Top-Left (x, y)
@@ -174,13 +184,27 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
     }
   }
 
-  // 5. Ensure the 4 docking hubs are unconditionally cleared and marked
+  // Heavy orchard fruit-tree canopy in inner blocks (2x demand -> tank refills & dock scheduling active)
+  for (let y = 6; y < GRID_HEIGHT - 6; y++) {
+    for (let x = 6; x < GRID_WIDTH - 6; x++) {
+      if (grid.getCell(x, y) === CellType.UNCOV_CROP && !grid.isDockZone(x, y)) {
+        const idx = grid.getIndex(x, y);
+        grid.setDemandByIndex(idx, 2);
+      }
+    }
+  }
+
+  // 5. Ensure the docking hubs are unconditionally cleared and marked
   grid.applyDockingHubs();
 
-  // Also ensure departure corridors from each dock into the orchard are guaranteed open
+  // Also ensure departure corridors from each dock into the orchard are guaranteed open (FALLOW apron)
   const clearDeparture = (startX: number, startY: number, dx: number, dy: number, steps: number) => {
     for (let s = 0; s < steps; s++) {
-      grid.setCell(startX + s * dx, startY + s * dy, CellType.UNCOV_CROP);
+      const px = startX + s * dx;
+      const py = startY + s * dy;
+      if (grid.isInBounds(px, py) && !grid.isDockZone(px, py)) {
+        grid.setCell(px, py, CellType.FALLOW);
+      }
     }
   };
 
@@ -208,7 +232,7 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
           const cx = h.centerCoordinates.x + dx;
           const cy = h.centerCoordinates.y + dy;
           if (grid.isInBounds(cx, cy) && grid.getCell(cx, cy) === CellType.OBSTACLE) {
-            grid.setCell(cx, cy, CellType.UNCOV_CROP);
+            grid.setCell(cx, cy, CellType.FALLOW);
           }
         }
       }
@@ -219,15 +243,13 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
   // 6. Connectivity validation & automatic repair if an obstacle isolated any sector
   let validation = validateFieldConnectivity(grid);
   if (!validation.isValid) {
-    // If any docking hub or pocket is isolated, punch through cross-alleys
-    // Ensure central axes are fully open
     const midX = GRID_WIDTH / 2;
     const midY = GRID_HEIGHT / 2;
     for (let i = 0; i < GRID_WIDTH; i++) {
-      if (grid.getCell(i, midY) === CellType.OBSTACLE) grid.setCell(i, midY, CellType.UNCOV_CROP);
-      if (grid.getCell(i, midY - 1) === CellType.OBSTACLE) grid.setCell(i, midY - 1, CellType.UNCOV_CROP);
-      if (grid.getCell(midX, i) === CellType.OBSTACLE) grid.setCell(midX, i, CellType.UNCOV_CROP);
-      if (grid.getCell(midX - 1, i) === CellType.OBSTACLE) grid.setCell(midX - 1, i, CellType.UNCOV_CROP);
+      if (grid.getCell(i, midY) === CellType.OBSTACLE) grid.setCell(i, midY, CellType.FALLOW);
+      if (grid.getCell(i, midY - 1) === CellType.OBSTACLE) grid.setCell(i, midY - 1, CellType.FALLOW);
+      if (grid.getCell(midX, i) === CellType.OBSTACLE) grid.setCell(midX, i, CellType.FALLOW);
+      if (grid.getCell(midX - 1, i) === CellType.OBSTACLE) grid.setCell(midX - 1, i, CellType.FALLOW);
     }
     grid.applyDockingHubs();
     validation = validateFieldConnectivity(grid);

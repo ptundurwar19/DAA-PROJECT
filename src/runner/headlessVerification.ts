@@ -4,7 +4,7 @@
  */
 
 import { FieldGrid } from '../simulation/FieldGrid';
-import { CellType, DOCKING_HUBS, GRID_WIDTH, GRID_HEIGHT, ObstacleKind, TOTAL_CELLS } from '../simulation/types';
+import { CellType, DOCKING_HUBS, GRID_WIDTH, GRID_HEIGHT, ObstacleKind, TOTAL_CELLS, getDockPresetHubs } from '../simulation/types';
 import { SeededRNG } from '../simulation/rng';
 import { validateFieldConnectivity, findShortestPathBFS } from '../simulation/connectivity';
 import { DockEnergyOracle, findWindTurnPathAStar } from '../simulation/astar';
@@ -320,6 +320,37 @@ assert(
 
 console.log(
   `[TEST 12] ✓ Regression tests (Oracle payload scaling, tight battery, HOTSPOT_RUSH guard, dockAssignments, setCellByIndex) verified.`
+);
+
+// Test 13: Single-Dock (Small / Indian Farm) Preset & Multi-UAV Contention on 1 Dock
+const singleDockHubs = getDockPresetHubs('SINGLE_DOCK');
+assert(singleDockHubs.length === 1, 'SINGLE_DOCK preset must configure exactly 1 depot');
+const singleDockFarm = generateOpenAcreage({ seed: 12, customDocks: singleDockHubs });
+const singleUavMission = runCoverageMission(singleDockFarm, {
+  algorithm: 'PROPOSED_FLOW_STC_V3',
+  fleetSize: 1,
+  dockAssignments: [0],
+  recordFrames: false,
+});
+assert(singleUavMission.metrics.isComplete, '1-Dock + 1-UAV mission must reach 100% coverage');
+
+const sharedSingleDockMission = runCoverageMission(singleDockFarm, {
+  algorithm: 'PROPOSED_FLOW_STC_V3',
+  fleetSize: 3,
+  dockAssignments: [0, 0, 0],
+  energyConfig: { ...DEFAULT_ENERGY_CONFIG, batteryCapacity: 150, tankCapacity: 60 },
+  recordFrames: false,
+});
+assert(
+  sharedSingleDockMission.metrics.isComplete,
+  '1-Dock + 3-UAV multi-sortie mission must reach 100% coverage'
+);
+
+const optSingle = optimizeDockLocationsKMedian(singleDockFarm, 1);
+assert(optSingle.length === 1, 'optimizeDockLocationsKMedian(grid, 1) must return 1 central dock');
+
+console.log(
+  `[TEST 13] ✓ 1-Dock Small Farm (SINGLE_DOCK, 1-UAV & 3-UAV contention + 1-median opt) verified.`
 );
 
 console.log('\n================================================================');

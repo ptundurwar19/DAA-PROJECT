@@ -1,17 +1,25 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { FieldGrid } from '../simulation/FieldGrid';
+import { FieldGrid, SerializedField } from '../simulation/FieldGrid';
 import {
   TopologyType,
   CellType,
+  ObstacleKind,
+  ObstacleFlightRule,
   Coordinates,
   ConnectivityValidationResult,
   DockLayoutPreset,
   DockingHubConfig,
   getDockPresetHubs,
+  ChemicalMode,
+  ExclusionPolicy,
+  ScoutProfile,
+  FieldScoutMap,
 } from '../simulation/types';
 import { validateFieldConnectivity } from '../simulation/connectivity';
 import { optimizeDockLocationsKMedian } from '../simulation/maxFlow';
 import {
+  ALL_ALGORITHMS,
+  AppTopTab,
   BenchmarkComparisonRow,
   DEFAULT_ENERGY_CONFIG,
   DEFAULT_WIND_CONFIG,
@@ -21,26 +29,60 @@ import {
   PlannerAlgorithm,
   SimulationMode,
   SimulationRunRecord,
+  UavCommand,
+  UavCommandType,
   WindConfig,
 } from '../simulation/plannerTypes';
 import { compareAlgorithmsOnField, runCoverageMission } from '../simulation/planners';
+import {
+  DEFAULT_GPS_EXPORT_OPTIONS,
+  GpsExportOptions,
+  analyzeFieldAndRecommendPlanner,
+  exportUavToMavlinkWaypoints,
+  exportUavToQGCPlanJson,
+} from '../simulation/advisorAndExport';
 import { generateOpenAcreage } from '../environments/openField';
 import { generateStructuredOrchard } from '../environments/orchardField';
+import { generatePatchyHotspotsField } from '../environments/patchyHotspotField';
+import { generateTerracedMazeField } from '../environments/terracedMazeField';
+import { generateSlopedVraField } from '../environments/slopedVraField';
+import {
+  compileScoutMapToFieldGrid,
+  generateMockScoutMap,
+  ScoutCompileSummary,
+} from '../environments/scoutMock';
 import { CanvasField } from './CanvasField';
 import { RaceGrid } from './RaceGrid';
 import { ControlDeck, PlaybackSpeed } from './ControlDeck';
 import { TelemetryHUD } from './TelemetryHUD';
-import { GraduationCap, Users, Swords } from 'lucide-react';
-
-type BriefTab = 'PHYSICS' | 'ALGOS' | 'CPP';
+import {
+  FieldDesignerBar,
+  DesignerBrush,
+  BrushShape,
+  ToolMode,
+} from './FieldDesignerBar';
+import { AgronomyScoutPanel } from './AgronomyScoutPanel';
+import { BenchmarkLab } from './BenchmarkLab';
+import { PlaybackTimeline, TimelineEventMarker } from './PlaybackTimeline';
+import {
+  SavedFieldPreset,
+  STARTER_TEMPLATES,
+  deleteSavedPreset,
+  listSavedPresets,
+  loadAutosaveField,
+  saveAutosaveField,
+  saveNamedPreset,
+} from './fieldPresets';
+import { Plane, Users, FlaskConical, Tractor, AlertTriangle, Wrench } from 'lucide-react';
 
 export const App: React.FC = () => {
-  const [simMode, setSimMode] = useState<SimulationMode>('FLEET');
+  const [topTab, setTopTab] = useState<AppTopTab>('FLEET');
+  const [singleSubMode, setSingleSubMode] = useState<SimulationMode>('FLEET');
   const [fleetSize, setFleetSize] = useState<FleetSize>(4);
 
   const [topology, setTopology] = useState<TopologyType>('STRUCTURED_ORCHARD');
   const [seed, setSeed] = useState<number>(42);
-  const [sparsePylons, setSparsePylons] = useState<number>(8);
+  const [sparsePylons, setSparsePylons] = useState<number>(5);
   const [rowSpacing, setRowSpacing] = useState<number>(3);
   const [passageFreq, setPassageFreq] = useState<number>(0.35);
 
@@ -49,17 +91,47 @@ export const App: React.FC = () => {
     getDockPresetHubs('CORNERS')
   );
   const [moveDockIndex, setMoveDockIndex] = useState<number | null>(null);
+  const [dockAssignments, setDockAssignments] = useState<number[]>([0, 1, 2, 3]);
+
+  // Field Designer + Undo/Redo + Area Selection + Dock Move + Presets + Flight Rules
+  const [toolMode, setToolMode] = useState<ToolMode>('PAINT');
+  const [activeBrush, setActiveBrush] = useState<DesignerBrush>('OBS_NFZ');
+  const [brushShape, setBrushShape] = useState<BrushShape>('1x1');
+  const [selectedCells, setSelectedCells] = useState<Coordinates[]>([]);
+  const [undoStack, setUndoStack] = useState<FieldGrid[]>([]);
+  const [redoStack, setRedoStack] = useState<FieldGrid[]>([]);
+  const [showElevationOverlay, setShowElevationOverlay] = useState<boolean>(true);
+  const [obstacleFlightRule, setObstacleFlightRule] = useState<ObstacleFlightRule>('STRICT');
+  const [savedPresets, setSavedPresets] = useState<SavedFieldPreset[]>(() => listSavedPresets());
+  const [hasAutosave, setHasAutosave] = useState<boolean>(() => loadAutosaveField() !== null);
+  const [gpsOptions, setGpsOptions] = useState<GpsExportOptions>(DEFAULT_GPS_EXPORT_OPTIONS);
+
+  // Mocked Aerial Scout Mapping & Chemical Mission Mode
+  const [scoutEnabled, setScoutEnabled] = useState<boolean>(false);
+  const [scoutProfile, setScoutProfile] = useState<ScoutProfile>('NITROGEN_GRADIENT');
+  const [chemicalMode, setChemicalMode] = useState<ChemicalMode>('FERTILIZER');
+  const [exclusionPolicy, setExclusionPolicy] = useState<ExclusionPolicy>('STRICT_OBSTACLE');
+  const [scoutScanVersion, setScoutScanVersion] = useState<number>(0);
 
   const [algorithm, setAlgorithm] = useState<PlannerAlgorithm>('PROPOSED_FLOW_STC_V3');
   const [selectedRaceAlgos, setSelectedRaceAlgos] = useState<PlannerAlgorithm[]>([
     'GREEDY_BASELINE',
+    'BOUSTROPHEDON_SWEEP',
+    'DP_HELD_KARP',
     'PROPOSED_FLOW_STC_V3',
   ]);
+
   const [windConfig, setWindConfig] = useState<WindConfig>(DEFAULT_WIND_CONFIG);
   const [batteryCapacity, setBatteryCapacity] = useState<number>(
     DEFAULT_ENERGY_CONFIG.batteryCapacity
   );
   const [tankCapacity, setTankCapacity] = useState<number>(DEFAULT_ENERGY_CONFIG.tankCapacity);
+  const [slopeClimbEnergy, setSlopeClimbEnergy] = useState<number>(
+    DEFAULT_ENERGY_CONFIG.slopeClimbEnergy
+  );
+  const [payloadWeightFactor, setPayloadWeightFactor] = useState<number>(
+    DEFAULT_ENERGY_CONFIG.payloadWeightFactor
+  );
 
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speed, setSpeed] = useState<PlaybackSpeed>('5x');
@@ -68,103 +140,214 @@ export const App: React.FC = () => {
   const [dynamicNfz, setDynamicNfz] = useState<{ tick: number; cells: Coordinates[] } | undefined>(
     undefined
   );
+  const [scheduleNfzMode, setScheduleNfzMode] = useState<boolean>(false);
+  const [nfzTargetTick, setNfzTargetTick] = useState<number>(50);
+  const [uavCommands, setUavCommands] = useState<UavCommand[]>([]);
 
   const [selectedCompareAlgos, setSelectedCompareAlgos] = useState<PlannerAlgorithm[]>([
-    'GREEDY_BASELINE',
-    'DIJKSTRA_SWEEP',
-    'ASTAR_BACKTRACK',
-    'DP_HELD_KARP',
-    'PROPOSED_FLOW_STC_V3',
+    ...ALL_ALGORITHMS,
   ]);
   const [comparisonRows, setComparisonRows] = useState<BenchmarkComparisonRow[] | null>(null);
   const [comparisonSource, setComparisonSource] = useState<'TS' | 'CPP14' | null>(null);
   const [isComparingCpp, setIsComparingCpp] = useState<boolean>(false);
-  const [briefTab, setBriefTab] = useState<BriefTab>('PHYSICS');
 
   const [runHistory, setRunHistory] = useState<SimulationRunRecord[]>([]);
   const nextRunIdRef = useRef<number>(1);
   const loggedMissionKeyRef = useRef<string>('');
 
-  const [baseGrid, setBaseGrid] = useState<FieldGrid>(() =>
-    generateStructuredOrchard({ seed: 42, rowSpacing: 3, passageFrequency: 0.35, barrierClusters: 2 })
-  );
-
-  // Rebuild field whenever topology, seed, or dock configuration changes
-  useEffect(() => {
-    const docksToApply = dockPreset === 'CORNERS' ? undefined : customDocks;
-    const next =
-      topology === 'OPEN_ACREAGE'
-        ? generateOpenAcreage({
-            seed,
-            sparsePylonCount: sparsePylons,
-            customDocks: docksToApply,
-          })
-        : generateStructuredOrchard({
-            seed,
+  const buildTopologyGrid = useCallback(
+    (
+      topo: Exclude<TopologyType, 'CUSTOM_FIELD'>,
+      s: number,
+      docks?: readonly DockingHubConfig[]
+    ): FieldGrid => {
+      switch (topo) {
+        case 'OPEN_ACREAGE':
+          return generateOpenAcreage({ seed: s, sparsePylonCount: sparsePylons, customDocks: docks });
+        case 'STRUCTURED_ORCHARD':
+          return generateStructuredOrchard({
+            seed: s,
             rowSpacing,
             passageFrequency: passageFreq,
             barrierClusters: 2,
-            customDocks: docksToApply,
+            customDocks: docks,
           });
-    setBaseGrid(next);
+        case 'PATCHY_HOTSPOTS':
+          return generatePatchyHotspotsField({ seed: s, patchCount: 11, customDocks: docks });
+        case 'TERRACED_MAZE':
+          return generateTerracedMazeField({ seed: s, customDocks: docks });
+        case 'SLOPED_VRA_TERRAIN':
+          return generateSlopedVraField({ seed: s, customDocks: docks });
+      }
+    },
+    [sparsePylons, rowSpacing, passageFreq]
+  );
+
+  const [rawBaseGrid, setRawBaseGrid] = useState<FieldGrid>(() =>
+    generateStructuredOrchard({ seed: 42, rowSpacing: 3, passageFrequency: 0.35, barrierClusters: 2 })
+  );
+
+  const customDocksRef = useRef<DockingHubConfig[]>(customDocks);
+  customDocksRef.current = customDocks;
+  const dockPresetRef = useRef<DockLayoutPreset>(dockPreset);
+  dockPresetRef.current = dockPreset;
+
+  useEffect(() => {
+    if (topology === 'CUSTOM_FIELD') return;
+    const docksToApply =
+      dockPresetRef.current === 'CORNERS' || dockPresetRef.current === 'OPTIMIZED'
+        ? undefined
+        : customDocksRef.current;
+    let nextGrid = buildTopologyGrid(topology, seed, docksToApply);
+    if (dockPresetRef.current === 'OPTIMIZED') {
+      const optHubs = optimizeDockLocationsKMedian(nextGrid);
+      nextGrid = buildTopologyGrid(topology, seed, optHubs);
+      setCustomDocks(
+        optHubs.map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+      );
+    }
+    setRawBaseGrid(nextGrid);
+    setSelectedCells([]);
     setFrameIndex(0);
     setIsPlaying(false);
     setDynamicNfz(undefined);
+    setUavCommands([]);
     setComparisonRows(null);
-  }, [topology, seed, sparsePylons, rowSpacing, passageFreq, dockPreset, customDocks]);
+  }, [topology, seed, buildTopologyGrid]);
+
+  // Generate Mocked Aerial Scout Scan & Compile Prescription Field + Obstacle Flight Rule
+  const { activeScoutMap, compileSummary, preRuleGrid, operationalGrid } = useMemo<{
+    activeScoutMap: FieldScoutMap | null;
+    compileSummary: ScoutCompileSummary | null;
+    preRuleGrid: FieldGrid;
+    operationalGrid: FieldGrid;
+  }>(() => {
+    if (!scoutEnabled) {
+      return {
+        activeScoutMap: null,
+        compileSummary: null,
+        preRuleGrid: rawBaseGrid,
+        operationalGrid: rawBaseGrid.withFlightRule(obstacleFlightRule),
+      };
+    }
+    const scoutMap = generateMockScoutMap(rawBaseGrid, seed + scoutScanVersion * 131, scoutProfile);
+    const compiled = compileScoutMapToFieldGrid(
+      rawBaseGrid,
+      scoutMap,
+      chemicalMode,
+      exclusionPolicy
+    );
+    return {
+      activeScoutMap: scoutMap,
+      compileSummary: compiled,
+      preRuleGrid: compiled.grid,
+      operationalGrid: compiled.grid.withFlightRule(obstacleFlightRule),
+    };
+  }, [
+    scoutEnabled,
+    rawBaseGrid,
+    seed,
+    scoutScanVersion,
+    scoutProfile,
+    chemicalMode,
+    exclusionPolicy,
+    obstacleFlightRule,
+  ]);
+
+  useEffect(() => {
+    if (topology === 'CUSTOM_FIELD') {
+      saveAutosaveField(rawBaseGrid);
+      setHasAutosave(true);
+    }
+  }, [topology, rawBaseGrid]);
+
+  // User manual obstacle edits when scoutEnabled is ON still apply cleanly onto rawBaseGrid
+  const effectiveFleetSize: FleetSize = topTab === 'SINGLE' ? 1 : fleetSize;
+  const activeSimMode: SimulationMode = topTab === 'SINGLE' ? singleSubMode : 'FLEET';
 
   const energyConfig: EnergyConfig = useMemo(
     () => ({
       ...DEFAULT_ENERGY_CONFIG,
       batteryCapacity,
       tankCapacity,
+      slopeClimbEnergy,
+      payloadWeightFactor,
+      cellSizeMeters: gpsOptions.cellSizeMeters,
     }),
-    [batteryCapacity, tankCapacity]
+    [batteryCapacity, tankCapacity, slopeClimbEnergy, payloadWeightFactor, gpsOptions.cellSizeMeters]
   );
 
   const connectivity: ConnectivityValidationResult = useMemo(
-    () => validateFieldConnectivity(baseGrid),
-    [baseGrid]
+    () => validateFieldConnectivity(operationalGrid),
+    [operationalGrid]
   );
 
-  // Fleet Mode mission
+  const recommendation = useMemo(
+    () =>
+      analyzeFieldAndRecommendPlanner(
+        operationalGrid,
+        energyConfig,
+        windConfig,
+        effectiveFleetSize,
+        dockAssignments
+      ),
+    [operationalGrid, energyConfig, windConfig, effectiveFleetSize, dockAssignments]
+  );
+
+  useEffect(() => {
+    setComparisonRows(null);
+  }, [operationalGrid, energyConfig, windConfig, effectiveFleetSize, dockAssignments]);
+
   const fleetMission: MissionResult = useMemo(() => {
-    return runCoverageMission(baseGrid, {
+    return runCoverageMission(operationalGrid, {
       algorithm,
-      fleetSize,
+      fleetSize: effectiveFleetSize,
+      dockAssignments,
       energyConfig,
       windConfig,
       recordFrames: true,
-      faultAtTick: faultInjected && fleetSize > 1 ? 60 : undefined,
+      faultAtTick: faultInjected && effectiveFleetSize > 1 ? 60 : undefined,
       faultUavId: 1,
       dynamicNfz,
+      uavCommands,
     });
-  }, [baseGrid, algorithm, fleetSize, energyConfig, windConfig, faultInjected, dynamicNfz]);
+  }, [
+    operationalGrid,
+    algorithm,
+    effectiveFleetSize,
+    dockAssignments,
+    energyConfig,
+    windConfig,
+    faultInjected,
+    dynamicNfz,
+    uavCommands,
+  ]);
 
-  // Multi-Algo Race Mode missions (1 Drone per selected algorithm)
   const raceMissions: Record<PlannerAlgorithm, MissionResult | undefined> = useMemo(() => {
     const map: Record<PlannerAlgorithm, MissionResult | undefined> = {
       GREEDY_BASELINE: undefined,
-      DIJKSTRA_SWEEP: undefined,
+      BOUSTROPHEDON_SWEEP: undefined,
       ASTAR_BACKTRACK: undefined,
       DP_HELD_KARP: undefined,
       PROPOSED_FLOW_STC_V3: undefined,
+      SA_2OPT_VRA: undefined,
     };
-    if (simMode !== 'RACE') return map;
+    if (topTab !== 'SINGLE' || singleSubMode !== 'RACE') return map;
     for (const algo of selectedRaceAlgos) {
-      map[algo] = runCoverageMission(baseGrid, {
+      map[algo] = runCoverageMission(operationalGrid, {
         algorithm: algo,
         fleetSize: 1,
+        dockAssignments,
         energyConfig,
         windConfig,
         recordFrames: true,
       });
     }
     return map;
-  }, [simMode, selectedRaceAlgos, baseGrid, energyConfig, windConfig]);
+  }, [topTab, singleSubMode, selectedRaceAlgos, operationalGrid, dockAssignments, energyConfig, windConfig]);
 
   const maxFrameIndex = useMemo(() => {
-    if (simMode === 'FLEET') {
+    if (activeSimMode === 'FLEET') {
       return Math.max(0, fleetMission.frames.length - 1);
     }
     let m = 0;
@@ -173,13 +356,12 @@ export const App: React.FC = () => {
       if (res) m = Math.max(m, res.frames.length - 1);
     }
     return m;
-  }, [simMode, fleetMission, raceMissions, selectedRaceAlgos]);
+  }, [activeSimMode, fleetMission, raceMissions, selectedRaceAlgos]);
 
   useEffect(() => {
     setFrameIndex((prev) => Math.min(prev, maxFrameIndex));
   }, [maxFrameIndex]);
 
-  // Automatically record simulation run results into persistent Ledger upon completion
   useEffect(() => {
     if (maxFrameIndex === 0 || frameIndex < maxFrameIndex) return;
     const windLabel =
@@ -189,25 +371,30 @@ export const App: React.FC = () => {
     const dockSig = customDocks
       .map((h) => `${h.centerCoordinates.x},${h.centerCoordinates.y}`)
       .join(';');
+    const dockAssignSig = dockAssignments.slice(0, effectiveFleetSize).join(',');
+    const physicsSig = `${batteryCapacity}|${tankCapacity}|${slopeClimbEnergy}|${payloadWeightFactor}|${obstacleFlightRule}|${windConfig.shiftAtTick ?? 0}`;
 
-    if (simMode === 'FLEET') {
-      const key = `FLEET|${fleetSize}|${dockPreset}|${dockSig}|${topology}|${seed}|${algorithm}|${windLabel}|${faultInjected}`;
+    if (activeSimMode === 'FLEET') {
+      const nfzSig = dynamicNfz ? `${dynamicNfz.tick}:${dynamicNfz.cells.length}` : '0';
+      const cmdSig = uavCommands.map((c) => `${c.tick}:${c.uavId}:${c.type}`).join(',');
+      const scoutSig = scoutEnabled ? `${scoutProfile}:${chemicalMode}:${exclusionPolicy}` : 'OFF';
+      const key = `FLEET|${effectiveFleetSize}|${dockPreset}|${dockSig}|${dockAssignSig}|${topology}|${seed}|${algorithm}|${windLabel}|${physicsSig}|${faultInjected}|${nfzSig}|${cmdSig}|${scoutSig}`;
       if (loggedMissionKeyRef.current === key) return;
       loggedMissionKeyRef.current = key;
       const rec: SimulationRunRecord = {
         id: nextRunIdRef.current++,
         mode: 'FLEET',
-        fleetSize,
+        fleetSize: effectiveFleetSize,
         dockPreset,
-        topology,
+        topology: scoutEnabled ? `${topology}(${chemicalMode})` : topology,
         seed,
         windLabel,
-        faultInjected: faultInjected && fleetSize > 1,
+        faultInjected: faultInjected && effectiveFleetSize > 1,
         metrics: fleetMission.metrics,
       };
       setRunHistory((prev) => [rec, ...prev].slice(0, 40));
     } else {
-      const key = `RACE|${selectedRaceAlgos.join(',')}|${dockPreset}|${dockSig}|${topology}|${seed}|${windLabel}`;
+      const key = `RACE|${selectedRaceAlgos.join(',')}|${dockPreset}|${dockSig}|${dockAssignSig}|${topology}|${seed}|${windLabel}|${physicsSig}`;
       if (loggedMissionKeyRef.current === key) return;
       loggedMissionKeyRef.current = key;
       const newRecords: SimulationRunRecord[] = [];
@@ -233,8 +420,8 @@ export const App: React.FC = () => {
   }, [
     frameIndex,
     maxFrameIndex,
-    simMode,
-    fleetSize,
+    activeSimMode,
+    effectiveFleetSize,
     dockPreset,
     customDocks,
     topology,
@@ -245,16 +432,16 @@ export const App: React.FC = () => {
     fleetMission,
     raceMissions,
     selectedRaceAlgos,
+    scoutEnabled,
+    chemicalMode,
   ]);
 
-  // Playback loop
   useEffect(() => {
     if (!isPlaying) return;
     if (frameIndex >= maxFrameIndex) {
       setIsPlaying(false);
       return;
     }
-
     if (speed === 'INSTANT') {
       setFrameIndex(maxFrameIndex);
       setIsPlaying(false);
@@ -276,23 +463,23 @@ export const App: React.FC = () => {
   }, [isPlaying, speed, frameIndex, maxFrameIndex]);
 
   const { displayGrid, partialTrails, activeFrame } = useMemo(() => {
-    const g = baseGrid.clone();
+    const g = operationalGrid.clone();
     const clampedIdx = Math.min(frameIndex, Math.max(0, fleetMission.frames.length - 1));
     const frame = fleetMission.frames[clampedIdx];
-
-    if (dynamicNfz && clampedIdx >= dynamicNfz.tick) {
-      for (const pt of dynamicNfz.cells) {
-        if (!g.isDockZone(pt.x, pt.y) && g.isInBounds(pt.x, pt.y)) {
-          g.setCell(pt.x, pt.y, CellType.OBSTACLE);
-        }
-      }
-    }
 
     for (let f = 0; f <= clampedIdx; f++) {
       const fr = fleetMission.frames[f];
       if (!fr) continue;
       for (const cellIdx of fr.newlyTreatedIndices) {
         g.setCellByIndex(cellIdx, CellType.TREATED_CROP);
+      }
+    }
+
+    if (dynamicNfz && clampedIdx >= dynamicNfz.tick) {
+      for (const pt of dynamicNfz.cells) {
+        if (!g.isDockZone(pt.x, pt.y) && g.isInBounds(pt.x, pt.y)) {
+          g.setCell(pt.x, pt.y, CellType.OBSTACLE, ObstacleKind.NO_FLY_ZONE);
+        }
       }
     }
 
@@ -306,69 +493,354 @@ export const App: React.FC = () => {
       partialTrails: trails,
       activeFrame: frame,
     };
-  }, [baseGrid, fleetMission, frameIndex, dynamicNfz]);
+  }, [operationalGrid, fleetMission, frameIndex, dynamicNfz]);
 
-  const handleCellClick = useCallback(
-    (coords: Coordinates, currentType: CellType) => {
-      if (moveDockIndex !== null) {
-        const cloned = baseGrid.clone();
-        if (cloned.relocateDock(moveDockIndex, coords.x, coords.y)) {
-          const updatedHubs = cloned.getDockHubs().map((h) => ({
-            ...h,
-            centerCoordinates: { ...h.centerCoordinates },
-          }));
-          setCustomDocks(updatedHubs);
-          setDockPreset('CUSTOM');
-          setMoveDockIndex(null);
-          setFrameIndex(0);
-          setIsPlaying(false);
+  const applyBrushCells = useCallback(
+    (grid: FieldGrid, cells: Coordinates[], brush: DesignerBrush) => {
+      for (const pt of cells) {
+        const { x, y } = pt;
+        if (!grid.isInBounds(x, y) || grid.isDockZone(x, y)) continue;
+        const idx = grid.getIndex(x, y);
+
+        switch (brush) {
+          case 'CROP_LOW':
+            grid.setCell(x, y, CellType.UNCOV_CROP);
+            grid.setPriorityByIndex(idx, 1);
+            grid.setDosageByIndex(idx, 0.5);
+            grid.setPreTreatedMaskByIndex(idx, false);
+            break;
+          case 'CROP':
+            grid.setCell(x, y, CellType.UNCOV_CROP);
+            grid.setPriorityByIndex(idx, 1);
+            grid.setDosageByIndex(idx, 1.0);
+            grid.setPreTreatedMaskByIndex(idx, false);
+            break;
+          case 'DENSE_VRA':
+            grid.setCell(x, y, CellType.UNCOV_CROP);
+            grid.setPriorityByIndex(idx, 2);
+            grid.setDosageByIndex(idx, 2.0);
+            grid.setPreTreatedMaskByIndex(idx, false);
+            break;
+          case 'HOTSPOT':
+            grid.setCell(x, y, CellType.UNCOV_CROP);
+            grid.setPriorityByIndex(idx, 3);
+            grid.setDosageByIndex(idx, 3.0);
+            grid.setPreTreatedMaskByIndex(idx, false);
+            break;
+          case 'PRE_TREATED':
+            if (exclusionPolicy === 'STRICT_OBSTACLE') {
+              grid.setCell(x, y, CellType.OBSTACLE, ObstacleKind.PROTECTED_PLANT);
+            } else {
+              grid.setCell(x, y, CellType.PRE_TREATED);
+            }
+            break;
+          case 'FALLOW':
+            grid.setCell(x, y, CellType.FALLOW);
+            break;
+          case 'OBS_NFZ':
+            grid.setCell(x, y, CellType.OBSTACLE, ObstacleKind.NO_FLY_ZONE);
+            break;
+          case 'OBS_TREE':
+            grid.setCell(x, y, CellType.OBSTACLE, ObstacleKind.TREE_CANOPY);
+            break;
+          case 'OBS_PYLON':
+            grid.setCell(x, y, CellType.OBSTACLE, ObstacleKind.INFRASTRUCTURE);
+            break;
+          case 'OBS_ROCK':
+            grid.setCell(x, y, CellType.OBSTACLE, ObstacleKind.TERRAIN_ROCK);
+            break;
+          case 'CLEAR_ALL':
+            grid.setCell(x, y, CellType.UNCOV_CROP);
+            grid.setPriorityByIndex(idx, 1);
+            grid.setDosageByIndex(idx, 1.0);
+            grid.setPreTreatedMaskByIndex(idx, false);
+            break;
+          case 'ELEV_UP':
+            grid.setElevation(x, y, grid.getElevation(x, y) + 1);
+            break;
+          case 'ELEV_DOWN':
+            grid.setElevation(x, y, grid.getElevation(x, y) - 1);
+            break;
         }
+      }
+    },
+    [exclusionPolicy]
+  );
+
+  const timelineEvents = useMemo<TimelineEventMarker[]>(() => {
+    if (activeSimMode !== 'FLEET') return [];
+    const list: TimelineEventMarker[] = [];
+
+    if (windConfig.shiftAtTick && windConfig.shiftAtTick > 0 && windConfig.shiftAtTick <= maxFrameIndex) {
+      list.push({
+        id: `wind-${windConfig.shiftAtTick}`,
+        tick: windConfig.shiftAtTick,
+        kind: 'WIND',
+        label: `Wind Shift @${windConfig.shiftAtTick}t`,
+      });
+    }
+
+    if (faultInjected && effectiveFleetSize > 1 && maxFrameIndex >= 60) {
+      list.push({
+        id: 'fault-60',
+        tick: 60,
+        kind: 'FAULT',
+        label: 'UAV-B Fault @60t',
+      });
+    }
+
+    if (dynamicNfz && dynamicNfz.cells.length > 0) {
+      const clampedTick = Math.max(1, Math.min(maxFrameIndex, dynamicNfz.tick));
+      list.push({
+        id: `nfz-${dynamicNfz.tick}`,
+        tick: clampedTick,
+        kind: 'NFZ',
+        label: `NFZ (${dynamicNfz.cells.length}c) @${dynamicNfz.tick}t`,
+      });
+    }
+
+    for (let i = 0; i < uavCommands.length; i++) {
+      const cmd = uavCommands[i];
+      if (cmd.tick <= maxFrameIndex) {
+        list.push({
+          id: `cmd-${i}-${cmd.tick}`,
+          tick: cmd.tick,
+          kind: 'CMD',
+          label: `${cmd.type} U${cmd.uavId + 1} @${cmd.tick}t`,
+        });
+      }
+    }
+
+    const frames = fleetMission.frames;
+    for (let f = 1; f < frames.length; f++) {
+      const prev = frames[f - 1];
+      const curr = frames[f];
+      for (let u = 0; u < curr.uavs.length; u++) {
+        if (curr.uavs[u].status === 'RECHARGING' && prev.uavs[u]?.status !== 'RECHARGING') {
+          list.push({
+            id: `refill-${f}-${u}`,
+            tick: f,
+            kind: 'REFILL',
+            label: `${curr.uavs[u].name} Refill @${f}t`,
+          });
+        }
+      }
+    }
+
+    return list.sort((a, b) => a.tick - b.tick);
+  }, [activeSimMode, windConfig, faultInjected, effectiveFleetSize, dynamicNfz, uavCommands, fleetMission.frames, maxFrameIndex]);
+
+  const handleApplyEditCells = useCallback(
+    (cells: Coordinates[], brush: DesignerBrush) => {
+      if (cells.length === 0) return;
+
+      if (scheduleNfzMode && activeSimMode === 'FLEET') {
+        const targetTick = Math.max(1, nfzTargetTick);
+        setDynamicNfz((prev) => {
+          const map = new Map<number, Coordinates>();
+          if (prev && prev.tick === targetTick) {
+            for (const c of prev.cells) map.set(c.y * operationalGrid.width + c.x, c);
+          }
+          for (const c of cells) {
+            if (operationalGrid.isInBounds(c.x, c.y) && !operationalGrid.isDockZone(c.x, c.y)) {
+              map.set(c.y * operationalGrid.width + c.x, c);
+            }
+          }
+          return { tick: targetTick, cells: Array.from(map.values()) };
+        });
+        setIsPlaying(false);
+        setFrameIndex((prev) => (prev < targetTick ? targetTick : prev));
         return;
       }
 
-      if (baseGrid.isDockZone(coords.x, coords.y)) return;
+      // Snapshot current pre-rule grid into Undo stack (preserving scouted cells without baking OVERFLY_LOW)
+      const baseSnapshot = preRuleGrid.clone();
+      setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
+      setRedoStack([]);
 
-      if (frameIndex > 0) {
-        setDynamicNfz((prev) => ({
-          tick: frameIndex + 1,
-          cells: [...(prev?.cells ?? []), coords],
-        }));
-        return;
-      }
-
-      const next = baseGrid.clone();
-      if (currentType === CellType.OBSTACLE) {
-        next.setCell(coords.x, coords.y, CellType.UNCOV_CROP);
-      } else {
-        next.setCell(coords.x, coords.y, CellType.OBSTACLE);
-      }
-      setBaseGrid(next);
+      const next = baseSnapshot.clone();
+      applyBrushCells(next, cells, brush);
+      setRawBaseGrid(next);
+      if (scoutEnabled) setScoutEnabled(false);
+      setTopology('CUSTOM_FIELD');
+      setDynamicNfz(undefined);
+      setFrameIndex(0);
+      setIsPlaying(false);
       setComparisonRows(null);
     },
-    [baseGrid, frameIndex, moveDockIndex]
+    [scheduleNfzMode, activeSimMode, nfzTargetTick, operationalGrid, preRuleGrid, applyBrushCells, scoutEnabled]
+  );
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((r) => [...r.slice(-29), preRuleGrid.clone()]);
+      setRawBaseGrid(last);
+      setCustomDocks(
+        last.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+      );
+      setScoutEnabled(false);
+      setTopology('CUSTOM_FIELD');
+      setFrameIndex(0);
+      setIsPlaying(false);
+      setComparisonRows(null);
+      return prev.slice(0, -1);
+    });
+  }, [preRuleGrid]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const nextGrid = prev[prev.length - 1];
+      setUndoStack((u) => [...u.slice(-29), preRuleGrid.clone()]);
+      setRawBaseGrid(nextGrid);
+      setCustomDocks(
+        nextGrid.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+      );
+      setScoutEnabled(false);
+      setTopology('CUSTOM_FIELD');
+      setFrameIndex(0);
+      setIsPlaying(false);
+      setComparisonRows(null);
+      return prev.slice(0, -1);
+    });
+  }, [preRuleGrid]);
+
+  const handleAutoRepairConnectivity = useCallback(() => {
+    const baseSnapshot = preRuleGrid.clone();
+    setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
+    setRedoStack([]);
+    const repaired = baseSnapshot.clone();
+    // Clear 1-cell ring around docks and convert unreachable protected/obstacle pockets if needed
+    for (const h of repaired.getDockHubs()) {
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const cx = h.centerCoordinates.x + dx;
+          const cy = h.centerCoordinates.y + dy;
+          if (
+            repaired.isInBounds(cx, cy) &&
+            !repaired.isDockZone(cx, cy) &&
+            repaired.getCell(cx, cy) === CellType.OBSTACLE
+          ) {
+            repaired.setCell(cx, cy, CellType.UNCOV_CROP);
+          }
+        }
+      }
+    }
+    if (!validateFieldConnectivity(repaired).isValid) {
+      const midX = Math.floor(repaired.width / 2);
+      const midY = Math.floor(repaired.height / 2);
+      for (let i = 0; i < repaired.width; i++) {
+        if (repaired.getCell(i, midY) === CellType.OBSTACLE) repaired.setCell(i, midY, CellType.FALLOW);
+        if (repaired.getCell(midX, i) === CellType.OBSTACLE) repaired.setCell(midX, i, CellType.FALLOW);
+      }
+    }
+    setRawBaseGrid(repaired);
+    setScoutEnabled(false);
+    setTopology('CUSTOM_FIELD');
+    setFrameIndex(0);
+    setIsPlaying(false);
+  }, [preRuleGrid]);
+
+  const handleRelocateDock = useCallback(
+    (dockIndex: number, cx: number, cy: number): boolean => {
+      const baseSnapshot = preRuleGrid.clone();
+      if (!baseSnapshot.isDockPositionValid(dockIndex, cx, cy)) return false;
+
+      const next = baseSnapshot.clone();
+      if (!next.relocateDock(dockIndex, cx, cy)) return false;
+
+      setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
+      setRedoStack([]);
+      setRawBaseGrid(next);
+      setCustomDocks(
+        next.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+      );
+      setDockPreset('CUSTOM');
+      setMoveDockIndex(null);
+      if (scoutEnabled) setScoutEnabled(false);
+      setFrameIndex(0);
+      setIsPlaying(false);
+      setComparisonRows(null);
+      return true;
+    },
+    [preRuleGrid, scoutEnabled]
   );
 
   const handleSelectDockPreset = (preset: Exclude<DockLayoutPreset, 'CUSTOM'>) => {
     setMoveDockIndex(null);
-    if (preset === 'OPTIMIZED') {
-      const rawField =
-        topology === 'OPEN_ACREAGE'
-          ? generateOpenAcreage({ seed, sparsePylonCount: sparsePylons })
-          : generateStructuredOrchard({
-              seed,
-              rowSpacing,
-              passageFrequency: passageFreq,
-              barrierClusters: 2,
-            });
-      const optHubs = optimizeDockLocationsKMedian(rawField);
-      setCustomDocks(optHubs);
-      setDockPreset('OPTIMIZED');
-    } else {
-      setCustomDocks(getDockPresetHubs(preset));
-      setDockPreset(preset);
-    }
+    const nextHubs =
+      preset === 'OPTIMIZED'
+        ? optimizeDockLocationsKMedian(preRuleGrid)
+        : getDockPresetHubs(preset);
+
+    const baseSnapshot = preRuleGrid.clone();
+    setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
+    setRedoStack([]);
+    const next = rawBaseGrid.clone();
+    next.setDockHubs(nextHubs);
+    setRawBaseGrid(next);
+    setCustomDocks(nextHubs.map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } })));
+    setDockPreset(preset);
     setFrameIndex(0);
     setIsPlaying(false);
+    setComparisonRows(null);
+  };
+
+  const handleClearToOpenCrop = () => {
+    const fresh = new FieldGrid();
+    fresh.setDockHubs(customDocks);
+    fresh.clear();
+    setRawBaseGrid(fresh);
+    setScoutEnabled(false);
+    setTopology('CUSTOM_FIELD');
+    setFrameIndex(0);
+    setIsPlaying(false);
+    setComparisonRows(null);
+  };
+
+  const downloadFile = (filename: string, content: string, mime = 'text/plain;charset=utf-8;') => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportFieldJson = () => {
+    downloadFile(
+      `farmer_field_${topology}_seed${seed}.json`,
+      JSON.stringify(operationalGrid.toJSON(), null, 2),
+      'application/json'
+    );
+  };
+
+  const handleImportFieldJson = (jsonText: string) => {
+    try {
+      const parsed = JSON.parse(jsonText) as SerializedField;
+      const loaded = FieldGrid.fromJSON(parsed);
+      setRawBaseGrid(loaded);
+      setScoutEnabled(false);
+      setCustomDocks(
+        loaded.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+      );
+      setDockPreset('CUSTOM');
+      setTopology('CUSTOM_FIELD');
+      setFrameIndex(0);
+      setIsPlaying(false);
+      setComparisonRows(null);
+    } catch {
+      // Ignore malformed JSON files safely
+    }
+  };
+
+  const handleIssueUavCommand = (uavId: number, type: UavCommandType) => {
+    const cmdTick = Math.max(1, frameIndex + 1);
+    setUavCommands((prev) => [...prev, { tick: cmdTick, uavId, type }]);
+    setIsPlaying(true);
   };
 
   const handleTogglePlay = () => {
@@ -385,6 +857,8 @@ export const App: React.FC = () => {
     setIsPlaying(false);
     setFrameIndex(0);
     setDynamicNfz(undefined);
+    setScheduleNfzMode(false);
+    setUavCommands([]);
     loggedMissionKeyRef.current = '';
   };
 
@@ -409,8 +883,14 @@ export const App: React.FC = () => {
   };
 
   const handleRunComparison = async (useCpp: boolean) => {
-    const activeFleet: FleetSize = simMode === 'RACE' ? 1 : fleetSize;
-    if (useCpp) {
+    const usesDefaultDocks = dockAssignments.slice(0, effectiveFleetSize).every((d, i) => d === i);
+    if (
+      useCpp &&
+      topology !== 'CUSTOM_FIELD' &&
+      !scoutEnabled &&
+      obstacleFlightRule === 'STRICT' &&
+      usesDefaultDocks
+    ) {
       setIsComparingCpp(true);
       try {
         const docksParam =
@@ -426,8 +906,13 @@ export const App: React.FC = () => {
           windStrength: String(windConfig.windStrength),
           battery: String(batteryCapacity),
           tank: String(tankCapacity),
-          fleet: String(activeFleet),
+          fleet: String(effectiveFleetSize),
           docks: docksParam,
+          slope: String(slopeClimbEnergy),
+          payload: String(payloadWeightFactor),
+          pylons: String(sparsePylons),
+          rowSpacing: String(rowSpacing),
+          passageFreq: String(passageFreq),
         });
         const resp = await fetch(`/api/cpp-compare?${params.toString()}`);
         if (resp.ok) {
@@ -440,43 +925,34 @@ export const App: React.FC = () => {
           return;
         }
       } catch {
-        // Fallback smoothly to parity-verified TypeScript engine
+        // Fallback smoothly to TS engine
       }
       setIsComparingCpp(false);
     }
 
     const rows = compareAlgorithmsOnField(
-      baseGrid,
+      operationalGrid,
       energyConfig,
       windConfig,
       selectedCompareAlgos,
-      activeFleet
+      effectiveFleetSize,
+      dockAssignments
     );
     setComparisonRows(rows);
     setComparisonSource('TS');
   };
 
-  const downloadCsv = (filename: string, content: string) => {
-    const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
   const handleExportCsv = () => {
     if (!comparisonRows) return;
     const header =
-      'algorithm,coverage_pct,total_energy,saved_pct,turns90,revisit_pct,hover_ticks,hotspot_latency,makespan_ticks,compute_ms\n';
+      'algorithm,coverage_pct,total_energy,saved_pct,turns90,revisit_pct,hover_ticks,hotspot_latency,spray_eff_pct,makespan_ticks,compute_ms\n';
     const body = comparisonRows
       .map(
         (r) =>
-          `${r.algorithm},${r.metrics.coveragePercent.toFixed(2)},${r.metrics.totalEnergy.toFixed(2)},${r.energySavingsVsBaselinePercent.toFixed(2)},${r.metrics.totalTurns90},${r.metrics.revisitPercent.toFixed(2)},${r.metrics.hoverWaitTicks},${r.metrics.avgHotspotLatency.toFixed(2)},${r.metrics.makespanTicks},${r.metrics.computeTimeMs.toFixed(2)}`
+          `${r.algorithm},${r.metrics.coveragePercent.toFixed(2)},${r.metrics.totalEnergy.toFixed(2)},${r.energySavingsVsBaselinePercent.toFixed(2)},${r.metrics.totalTurns90},${r.metrics.revisitPercent.toFixed(2)},${r.metrics.hoverWaitTicks},${r.metrics.avgHotspotLatency.toFixed(2)},${r.metrics.sprayEfficiencyPercent.toFixed(2)},${r.metrics.makespanTicks},${r.metrics.computeTimeMs.toFixed(2)}`
       )
       .join('\n');
-    downloadCsv(`uav_v4_benchmark_${topology}_seed${seed}.csv`, header + body);
+    downloadFile(`uav_v5_benchmark_${topology}_seed${seed}.csv`, header + body, 'text/csv;charset=utf-8;');
   };
 
   const handleExportHistoryCsv = () => {
@@ -489,263 +965,524 @@ export const App: React.FC = () => {
           `${r.id},${r.mode},${r.fleetSize},${r.dockPreset},${r.topology},${r.seed},${r.windLabel},${r.faultInjected},${r.metrics.algorithm},${r.metrics.coveragePercent.toFixed(2)},${r.metrics.totalEnergy.toFixed(2)},${r.metrics.totalTurns90},${r.metrics.revisitPercent.toFixed(2)},${r.metrics.hoverWaitTicks},${r.metrics.avgHotspotLatency.toFixed(2)},${r.metrics.makespanTicks}`
       )
       .join('\n');
-    downloadCsv('uav_v4_simulation_ledger.csv', header + body);
+    downloadFile('uav_v5_simulation_ledger.csv', header + body, 'text/csv;charset=utf-8;');
   };
 
+  const raceLeadAlgo = selectedRaceAlgos[0] ?? algorithm;
+  const raceLeadMission = raceMissions[raceLeadAlgo];
   const summarySourceFrame =
-    simMode === 'FLEET'
+    activeSimMode === 'FLEET'
       ? activeFrame
-      : raceMissions[selectedRaceAlgos[0]]?.frames[
+      : raceLeadMission?.frames[
           Math.min(
             frameIndex,
-            Math.max(0, (raceMissions[selectedRaceAlgos[0]]?.frames.length ?? 1) - 1)
+            Math.max(0, (raceLeadMission?.frames.length ?? 1) - 1)
           )
         ];
 
+  const protectedCount = compileSummary
+    ? compileSummary.protectedObstacles + compileSummary.preTreatedTransit
+    : operationalGrid.getStatistics().protectedPlantObstacles +
+      operationalGrid.getStatistics().preTreatedCells;
+  const chemicalSavedPct = compileSummary ? compileSummary.chemicalSavedPercent : 0;
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      {/* Header with Top Mode Switch */}
+      {/* Header with 3 Top Navigation Pills */}
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur-md sticky top-0 z-50">
         <div className="max-w-7xl mx-auto px-4 py-2.5 sm:px-6 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center space-x-3">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-cyan-600 flex items-center justify-center shadow-lg shadow-emerald-500/20">
-              <GraduationCap className="w-5 h-5 text-slate-950" />
+              <Tractor className="w-5 h-5 text-slate-950" />
             </div>
             <div>
               <h1 className="text-sm sm:text-base font-bold tracking-tight text-white font-mono">
-                Multi-UAV Coverage Path Planning (V4 Workbench)
+                AgriSwarm UAV Mission Planner &amp; DAA Solver
               </h1>
               <p className="text-[11px] text-slate-400">
-                CS3212 DAA • Relocatable Depots • Fleet vs Multi-Algo Race • C++14 & TS
+                Design Field &amp; Docks • Color-Coded Obstacles • Multi-UAV DAA Coverage
               </p>
             </div>
           </div>
 
-          {/* Top Mode Switch */}
-          <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 font-mono text-xs">
+          <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 font-mono text-xs gap-1">
             <button
               type="button"
               onClick={() => {
-                setSimMode('FLEET');
+                setTopTab('SINGLE');
+                setFrameIndex(0);
+                setIsPlaying(false);
+                setMoveDockIndex(null);
+              }}
+              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg transition-colors ${
+                topTab === 'SINGLE'
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Plane className="w-3.5 h-3.5" />
+              <span>Single UAV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setTopTab('FLEET');
                 setFrameIndex(0);
                 setIsPlaying(false);
               }}
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg transition-colors ${
-                simMode === 'FLEET'
+                topTab === 'FLEET'
                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <Users className="w-3.5 h-3.5" />
-              <span>Fleet (1–4 Drones)</span>
+              <span>Multi-UAV Fleet</span>
             </button>
+
             <button
               type="button"
               onClick={() => {
-                setSimMode('RACE');
-                setMoveDockIndex(null);
-                setFrameIndex(0);
+                setTopTab('BENCHMARK');
                 setIsPlaying(false);
               }}
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg transition-colors ${
-                simMode === 'RACE'
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold'
+                topTab === 'BENCHMARK'
+                  ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40 font-semibold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              <Swords className="w-3.5 h-3.5" />
-              <span>Multi-Algo Race (1 Drone)</span>
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>DAA Benchmark</span>
             </button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-5 sm:px-6 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div className="lg:col-span-7 flex flex-col gap-3">
-          {simMode === 'FLEET' ? (
-            <CanvasField
-              grid={displayGrid}
-              onCellClick={handleCellClick}
-              uavs={activeFrame?.uavs ?? []}
-              trails={partialTrails}
-              sectorOwner={fleetMission.sectorOwner}
-              bottleneckIndices={fleetMission.bottleneckIndices}
-              windConfig={windConfig}
-              isMidFlight={frameIndex > 0}
-              moveDockIndex={moveDockIndex}
-            />
-          ) : (
-            <RaceGrid
-              baseGrid={baseGrid}
-              missions={raceMissions}
-              selectedAlgos={selectedRaceAlgos}
+      {topTab === 'BENCHMARK' ? (
+        <BenchmarkLab
+          baseGrid={operationalGrid}
+          topology={topology}
+          seed={seed}
+          fleetSize={effectiveFleetSize}
+          windConfig={windConfig}
+          energyConfig={energyConfig}
+          selectedCompareAlgos={selectedCompareAlgos}
+          onToggleCompareAlgo={handleToggleCompareAlgo}
+          comparisonRows={comparisonRows}
+          comparisonSource={comparisonSource}
+          isComparingCpp={isComparingCpp}
+          onRunComparison={handleRunComparison}
+          onExportCsv={handleExportCsv}
+          runHistory={runHistory}
+          onClearHistory={() => {
+            setRunHistory([]);
+            loggedMissionKeyRef.current = '';
+          }}
+          onExportHistoryCsv={handleExportHistoryCsv}
+        />
+      ) : (
+        <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-5 sm:px-6 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <div className="lg:col-span-7 flex flex-col gap-3">
+            {activeSimMode === 'FLEET' && (
+              <>
+                <AgronomyScoutPanel
+                  scoutEnabled={scoutEnabled}
+                  setScoutEnabled={(v) => {
+                    setScoutEnabled(v);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  scoutProfile={scoutProfile}
+                  setScoutProfile={(p) => {
+                    setScoutProfile(p);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  chemicalMode={chemicalMode}
+                  setChemicalMode={(m) => {
+                    setChemicalMode(m);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  exclusionPolicy={exclusionPolicy}
+                  setExclusionPolicy={(p) => {
+                    setExclusionPolicy(p);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  compileSummary={compileSummary}
+                  onRescanMock={() => setScoutScanVersion((v) => v + 1)}
+                />
+
+                <FieldDesignerBar
+                  toolMode={toolMode}
+                  setToolMode={(m) => {
+                    setToolMode(m);
+                    if (m === 'PAINT') setMoveDockIndex(null);
+                    if (m === 'SELECT') setScheduleNfzMode(false);
+                  }}
+                  activeBrush={activeBrush}
+                  onSelectBrush={(b) => {
+                    setActiveBrush(b);
+                    setToolMode('PAINT');
+                    setMoveDockIndex(null);
+                    if (b !== 'OBS_NFZ') setScheduleNfzMode(false);
+                  }}
+                  brushShape={brushShape}
+                  onSelectBrushShape={(s) => {
+                    setBrushShape(s);
+                    setToolMode('PAINT');
+                    setMoveDockIndex(null);
+                  }}
+                  selectedAreaCount={selectedCells.length}
+                  onApplyToSelectedArea={(brush) => handleApplyEditCells(selectedCells, brush)}
+                  onClearSelectedArea={() => setSelectedCells([])}
+                  moveDockIndex={moveDockIndex}
+                  setMoveDockIndex={(idx) => {
+                    setMoveDockIndex(idx);
+                    if (idx !== null) {
+                      setToolMode('SELECT');
+                      setScheduleNfzMode(false);
+                    }
+                  }}
+                  canUndo={undoStack.length > 0}
+                  canRedo={redoStack.length > 0}
+                  onUndo={handleUndo}
+                  onRedo={handleRedo}
+                  showElevationOverlay={showElevationOverlay}
+                  setShowElevationOverlay={setShowElevationOverlay}
+                  obstacleFlightRule={obstacleFlightRule}
+                  setObstacleFlightRule={(r) => {
+                    setObstacleFlightRule(r);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  savedPresets={savedPresets}
+                  hasAutosave={hasAutosave}
+                  onApplyStarterTemplate={(templateId) => {
+                    const tpl = STARTER_TEMPLATES.find((t) => t.id === templateId);
+                    if (!tpl) return;
+                    const baseSnapshot = preRuleGrid.clone();
+                    setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
+                    setRedoStack([]);
+                    const built = tpl.build();
+                    setRawBaseGrid(built);
+                    setCustomDocks(
+                      built.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+                    );
+                    setDockPreset('CORNERS');
+                    setScoutEnabled(false);
+                    setTopology('CUSTOM_FIELD');
+                    setSelectedCells([]);
+                    setDynamicNfz(undefined);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                    setComparisonRows(null);
+                  }}
+                  onSaveNamedPreset={(name) => {
+                    setSavedPresets(saveNamedPreset(name, preRuleGrid));
+                  }}
+                  onLoadSavedPreset={(preset) => {
+                    try {
+                      const loaded = FieldGrid.fromJSON(preset.payload);
+                      const baseSnapshot = preRuleGrid.clone();
+                      setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
+                      setRedoStack([]);
+                      setRawBaseGrid(loaded);
+                      setCustomDocks(
+                        loaded.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+                      );
+                      setDockPreset('CUSTOM');
+                      setScoutEnabled(false);
+                      setTopology('CUSTOM_FIELD');
+                      setSelectedCells([]);
+                      setDynamicNfz(undefined);
+                      setFrameIndex(0);
+                      setIsPlaying(false);
+                      setComparisonRows(null);
+                    } catch {
+                      // Ignore malformed saved payload
+                    }
+                  }}
+                  onDeleteSavedPreset={(id) => {
+                    setSavedPresets(deleteSavedPreset(id));
+                  }}
+                  onRestoreAutosave={() => {
+                    const loaded = loadAutosaveField();
+                    if (!loaded) return;
+                    const baseSnapshot = preRuleGrid.clone();
+                    setUndoStack((prev) => [...prev.slice(-29), baseSnapshot]);
+                    setRedoStack([]);
+                    setRawBaseGrid(loaded);
+                    setCustomDocks(
+                      loaded.getDockHubs().map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } }))
+                    );
+                    setDockPreset('CUSTOM');
+                    setScoutEnabled(false);
+                    setTopology('CUSTOM_FIELD');
+                    setSelectedCells([]);
+                    setDynamicNfz(undefined);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                    setComparisonRows(null);
+                  }}
+                  onClearToOpenCrop={() => {
+                    setSelectedCells([]);
+                    handleClearToOpenCrop();
+                  }}
+                  onExportFieldJson={handleExportFieldJson}
+                  onImportFieldJson={handleImportFieldJson}
+                />
+
+                {!connectivity.isValid && (
+                  <div className="bg-red-950/50 border border-red-500/40 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-red-200">
+                    <span className="flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                      <span>{connectivity.message}</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {undoStack.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleUndo}
+                          className="px-2 py-0.5 rounded bg-slate-900 text-slate-200 border border-slate-700"
+                        >
+                          Undo
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleAutoRepairConnectivity}
+                        className="flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold"
+                      >
+                        <Wrench className="w-3 h-3" />
+                        <span>Auto-Repair Path</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {activeSimMode === 'FLEET' ? (
+              <CanvasField
+                grid={displayGrid}
+                onApplyEditCells={handleApplyEditCells}
+                selectedCells={selectedCells}
+                onSelectArea={setSelectedCells}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                toolMode={toolMode}
+                activeBrush={activeBrush}
+                brushShape={brushShape}
+                showElevationOverlay={showElevationOverlay}
+                scoutMap={activeScoutMap}
+                uavs={activeFrame?.uavs ?? []}
+                trails={partialTrails}
+                fullTrails={fleetMission.fullTrails}
+                energyConfig={energyConfig}
+                sectorOwner={fleetMission.sectorOwner}
+                bottleneckIndices={fleetMission.bottleneckIndices}
+                windConfig={summarySourceFrame?.activeWind ?? windConfig}
+                moveDockIndex={moveDockIndex}
+                onSelectDock={(idx) => {
+                  setMoveDockIndex(idx);
+                  if (idx !== null) {
+                    setToolMode('SELECT');
+                    setScheduleNfzMode(false);
+                  }
+                }}
+                onRelocateDock={handleRelocateDock}
+                activeFleetSize={effectiveFleetSize}
+                dockAssignments={dockAssignments}
+              />
+            ) : (
+              <RaceGrid
+                baseGrid={operationalGrid}
+                missions={raceMissions}
+                selectedAlgos={selectedRaceAlgos}
+                frameIndex={frameIndex}
+                windConfig={windConfig}
+              />
+            )}
+
+            <PlaybackTimeline
               frameIndex={frameIndex}
-              windConfig={windConfig}
+              maxFrameIndex={maxFrameIndex}
+              onSeek={(tick) => {
+                setIsPlaying(false);
+                setFrameIndex(Math.max(0, Math.min(maxFrameIndex, tick)));
+              }}
+              events={timelineEvents}
+              canScheduleNfz={activeSimMode === 'FLEET'}
+              scheduleNfzMode={scheduleNfzMode}
+              onToggleScheduleNfzMode={() => {
+                setScheduleNfzMode((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    const defaultTick =
+                      frameIndex > 0 ? frameIndex : Math.max(1, Math.min(maxFrameIndex, 50));
+                    setNfzTargetTick(defaultTick);
+                    setToolMode('PAINT');
+                    setActiveBrush('OBS_NFZ');
+                    setMoveDockIndex(null);
+                  }
+                  return next;
+                });
+              }}
+              nfzTargetTick={nfzTargetTick}
+              onChangeNfzTargetTick={setNfzTargetTick}
+              hasDynamicNfz={Boolean(dynamicNfz && dynamicNfz.cells.length > 0)}
+              dynamicNfzCellCount={dynamicNfz?.cells.length ?? 0}
+              dynamicNfzTick={dynamicNfz?.tick}
+              onClearDynamicNfz={() => {
+                setDynamicNfz(undefined);
+                setScheduleNfzMode(false);
+              }}
             />
-          )}
 
-          <ControlDeck
-            simMode={simMode}
-            fleetSize={fleetSize}
-            setFleetSize={(n) => {
-              setFleetSize(n);
-              setFrameIndex(0);
-              setIsPlaying(false);
-            }}
-            topology={topology}
-            setTopology={setTopology}
-            seed={seed}
-            setSeed={setSeed}
-            algorithm={algorithm}
-            setAlgorithm={(a) => {
-              setAlgorithm(a);
-              setFrameIndex(0);
-              setIsPlaying(false);
-            }}
-            selectedRaceAlgos={selectedRaceAlgos}
-            onToggleRaceAlgo={handleToggleRaceAlgo}
-            dockPreset={dockPreset}
-            onSelectDockPreset={handleSelectDockPreset}
-            moveDockIndex={moveDockIndex}
-            setMoveDockIndex={setMoveDockIndex}
-            windConfig={windConfig}
-            setWindConfig={setWindConfig}
-            isPlaying={isPlaying}
-            onTogglePlay={handleTogglePlay}
-            onStep={() => setFrameIndex((p) => Math.min(maxFrameIndex, p + 1))}
-            onReset={handleReset}
-            speed={speed}
-            onCycleSpeed={() =>
-              setSpeed((s) => (s === '1x' ? '5x' : s === '5x' ? 'INSTANT' : '1x'))
-            }
-            faultInjected={faultInjected}
-            onToggleFault={() => {
-              setFaultInjected((f) => !f);
-              setFrameIndex(0);
-              setIsPlaying(false);
-            }}
-            sparsePylons={sparsePylons}
-            setSparsePylons={setSparsePylons}
-            rowSpacing={rowSpacing}
-            setRowSpacing={setRowSpacing}
-            passageFreq={passageFreq}
-            setPassageFreq={setPassageFreq}
-            batteryCapacity={batteryCapacity}
-            setBatteryCapacity={setBatteryCapacity}
-            tankCapacity={tankCapacity}
-            setTankCapacity={setTankCapacity}
-          />
-        </div>
-
-        <div className="lg:col-span-5 flex flex-col gap-4">
-          <TelemetryHUD
-            coveredCrop={summarySourceFrame?.coveredCropCells ?? 0}
-            totalCrop={fleetMission.metrics.totalCropCells}
-            currentTick={summarySourceFrame?.tick ?? 0}
-            currentEnergy={summarySourceFrame?.totalEnergy ?? 0}
-            currentTurns={summarySourceFrame?.totalTurns90 ?? 0}
-            hoverWaitTicks={summarySourceFrame?.hoverWaitTicks ?? 0}
-            uavs={summarySourceFrame?.uavs ?? []}
-            finalMetrics={
-              simMode === 'FLEET' && frameIndex >= maxFrameIndex ? fleetMission.metrics : null
-            }
-            connectivity={connectivity}
-            minCutSize={fleetMission.bottleneckIndices.length}
-            selectedCompareAlgos={selectedCompareAlgos}
-            onToggleCompareAlgo={handleToggleCompareAlgo}
-            comparisonRows={comparisonRows}
-            comparisonSource={comparisonSource}
-            isComparingCpp={isComparingCpp}
-            onRunComparison={handleRunComparison}
-            onExportCsv={handleExportCsv}
-            runHistory={runHistory}
-            onClearHistory={() => {
-              setRunHistory([]);
-              loggedMissionKeyRef.current = '';
-            }}
-            onExportHistoryCsv={handleExportHistoryCsv}
-          />
-
-          <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-3.5 text-xs">
-            <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 mb-3 font-mono text-[11px]">
-              <button
-                type="button"
-                onClick={() => setBriefTab('PHYSICS')}
-                className={`py-1 rounded-md transition-colors ${
-                  briefTab === 'PHYSICS'
-                    ? 'bg-slate-800 text-amber-300 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                V4 Features
-              </button>
-              <button
-                type="button"
-                onClick={() => setBriefTab('ALGOS')}
-                className={`py-1 rounded-md transition-colors ${
-                  briefTab === 'ALGOS'
-                    ? 'bg-slate-800 text-cyan-300 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                5 DAA Methods
-              </button>
-              <button
-                type="button"
-                onClick={() => setBriefTab('CPP')}
-                className={`py-1 rounded-md transition-colors ${
-                  briefTab === 'CPP'
-                    ? 'bg-slate-800 text-emerald-300 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                C++14 Engine
-              </button>
-            </div>
-
-            {briefTab === 'PHYSICS' && (
-              <ul className="space-y-1 text-[11px] text-slate-300 list-disc list-inside">
-                <li>
-                  <strong>Relocatable Depots + k-Median:</strong> Move any 3×3 station manually or click <code>Auto-Opt (k-Med)</code> to minimize graph return distance.
-                </li>
-                <li>
-                  <strong>Fleet vs Multi-Algo Race:</strong> Test 1–4 drones cooperatively or race 2–5 algorithms side-by-side with 1 drone.
-                </li>
-                <li>
-                  <strong>Persistent Sim Ledger:</strong> Every completed run logs to the Run Ledger with inline SVG charts &amp; CSV export.
-                </li>
-              </ul>
-            )}
-
-            {briefTab === 'ALGOS' && (
-              <ul className="space-y-1 text-[11px] text-slate-300 list-disc list-inside">
-                <li>
-                  <strong>Greedy &amp; Dijkstra Sweep (Units I, IV):</strong> Uncoordinated frontier vs fixed lawnmower baselines.
-                </li>
-                <li>
-                  <strong>Wind/Turn A* + Backtrack &amp; Held-Karp DP (Units I, III, VI):</strong> State-space (x,y,h) A* and exact O(K²·2^K) bitmask TSP DP.
-                </li>
-                <li>
-                  <strong>Proposed Flow-STC v3 (Units I–VI):</strong> Edmonds-Karp flow balancing, Min-Cut analysis, crosswind strips, and O(1) Dijkstra energy guard.
-                </li>
-              </ul>
-            )}
-
-            {briefTab === 'CPP' && (
-              <div className="space-y-1.5 text-[11px] text-slate-300 font-mono">
-                <p className="text-slate-400 font-sans">
-                  ISO C++14 core supports custom depot coordinates &amp; fleet sizes 1–4:
-                </p>
-                <div className="bg-slate-950 border border-slate-800 rounded p-2 text-[10px] text-emerald-300">
-                  npm run cpp:test
-                  <br />
-                  npm run cpp:benchmark
-                </div>
-              </div>
-            )}
+            <ControlDeck
+              isSingleTab={topTab === 'SINGLE'}
+              simMode={activeSimMode}
+              setSimMode={(m) => {
+                setSingleSubMode(m);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              fleetSize={fleetSize}
+              setFleetSize={(n) => {
+                setFleetSize(n);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              topology={topology}
+              setTopology={(t) => {
+                setTopology(t);
+              }}
+              seed={seed}
+              setSeed={setSeed}
+              algorithm={algorithm}
+              setAlgorithm={(a) => {
+                setAlgorithm(a);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              recommendedAlgo={recommendation.recommended}
+              selectedRaceAlgos={selectedRaceAlgos}
+              onToggleRaceAlgo={handleToggleRaceAlgo}
+              dockPreset={dockPreset}
+              onSelectDockPreset={handleSelectDockPreset}
+              dockAssignments={dockAssignments}
+              onSetDockAssignments={(next) => {
+                setDockAssignments(next);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              gpsOptions={gpsOptions}
+              onChangeGpsOptions={setGpsOptions}
+              windConfig={windConfig}
+              setWindConfig={setWindConfig}
+              isPlaying={isPlaying}
+              onTogglePlay={handleTogglePlay}
+              onStep={() => setFrameIndex((p) => Math.min(maxFrameIndex, p + 1))}
+              onReset={handleReset}
+              speed={speed}
+              onCycleSpeed={() =>
+                setSpeed((s) => (s === '1x' ? '5x' : s === '5x' ? 'INSTANT' : '1x'))
+              }
+              faultInjected={faultInjected}
+              onToggleFault={() => {
+                setFaultInjected((f) => !f);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              sparsePylons={sparsePylons}
+              setSparsePylons={setSparsePylons}
+              rowSpacing={rowSpacing}
+              setRowSpacing={setRowSpacing}
+              passageFreq={passageFreq}
+              setPassageFreq={setPassageFreq}
+              batteryCapacity={batteryCapacity}
+              setBatteryCapacity={setBatteryCapacity}
+              tankCapacity={tankCapacity}
+              setTankCapacity={setTankCapacity}
+              slopeClimbEnergy={slopeClimbEnergy}
+              setSlopeClimbEnergy={setSlopeClimbEnergy}
+              payloadWeightFactor={payloadWeightFactor}
+              setPayloadWeightFactor={setPayloadWeightFactor}
+            />
           </div>
-        </div>
-      </main>
+
+          <div className="lg:col-span-5 flex flex-col gap-4">
+            <TelemetryHUD
+              coveredCrop={summarySourceFrame?.coveredCropCells ?? 0}
+              totalCrop={fleetMission.metrics.totalCropCells}
+              cellSizeMeters={gpsOptions.cellSizeMeters}
+              hotspotsCovered={summarySourceFrame?.hotspotsCovered ?? 0}
+              hotspotsTotal={fleetMission.metrics.hotspotsTotal}
+              sprayDispensedUnits={summarySourceFrame?.sprayDispensedUnits ?? 0}
+              driftLossUnits={summarySourceFrame?.driftLossUnits ?? 0}
+              protectedCount={protectedCount}
+              chemicalSavedPct={chemicalSavedPct}
+              currentTick={summarySourceFrame?.tick ?? 0}
+              currentEnergy={summarySourceFrame?.totalEnergy ?? 0}
+              currentTurns={summarySourceFrame?.totalTurns90 ?? 0}
+              hoverWaitTicks={summarySourceFrame?.hoverWaitTicks ?? 0}
+              energyBreakdown={
+                summarySourceFrame?.energyBreakdown ?? {
+                  move: 0,
+                  wind: 0,
+                  turn: 0,
+                  slope: 0,
+                  payload: 0,
+                  spray: 0,
+                  hover: 0,
+                }
+              }
+              uavs={summarySourceFrame?.uavs ?? []}
+              activeAlgorithm={activeSimMode === 'FLEET' ? algorithm : raceLeadAlgo}
+              finalMetrics={
+                activeSimMode === 'FLEET'
+                  ? frameIndex >= maxFrameIndex
+                    ? fleetMission.metrics
+                    : null
+                  : raceLeadMission && frameIndex >= Math.max(0, raceLeadMission.frames.length - 1)
+                  ? raceLeadMission.metrics
+                  : null
+              }
+              connectivity={connectivity}
+              minCutSize={
+                activeSimMode === 'FLEET'
+                  ? fleetMission.bottleneckIndices.length
+                  : raceLeadMission?.bottleneckIndices.length ?? fleetMission.bottleneckIndices.length
+              }
+              recommendation={recommendation}
+              onApplyRecommended={(algo) => {
+                setAlgorithm(algo);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              uavCommands={uavCommands}
+              onIssueUavCommand={handleIssueUavCommand}
+              onClearCommands={() => {
+                setUavCommands([]);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              onExportQgcPlan={(uIdx) => {
+                const json = exportUavToQGCPlanJson(operationalGrid, fleetMission, uIdx, gpsOptions);
+                downloadFile(`uav_${uIdx + 1}_${algorithm}.plan`, json, 'application/json');
+              }}
+              onExportMavlink={(uIdx) => {
+                const wpl = exportUavToMavlinkWaypoints(operationalGrid, fleetMission, uIdx, gpsOptions);
+                downloadFile(`uav_${uIdx + 1}_${algorithm}.waypoints`, wpl);
+              }}
+            />
+          </div>
+        </main>
+      )}
     </div>
   );
 };

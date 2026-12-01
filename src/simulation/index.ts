@@ -1,6 +1,6 @@
 export * from './types';
-export * from './rng';
 export * from './FieldGrid';
+export * from './rng';
 export * from './connectivity';
 export * from './plannerTypes';
 export * from './astar';
@@ -8,3 +8,4 @@ export * from './maxFlow';
 export * from './dpSortie';
 export * from './stc';
 export * from './planners';
+export * from './advisorAndExport';

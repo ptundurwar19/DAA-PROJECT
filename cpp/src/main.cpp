@@ -45,21 +45,38 @@ static int runVerify() {
   std::cout << "[OK] Edmonds-Karp Max-Flow = " << minCut.maxFlowValue
             << ", Min-Cut bottlenecks = " << minCut.bottleneckCellIndices.size() << "\n";
 
-  // 4. All 5 Algorithms achieve 100% coverage under Wind + Hotspots
-  PlannerAlgo algos[5] = {
-      GREEDY_BASELINE, DIJKSTRA_SWEEP, ASTAR_BACKTRACK, DP_HELD_KARP, PROPOSED_FLOW_STC_V3};
-  for (int a = 0; a < 5; ++a) {
+  // 4. All 6 Algorithms achieve 100% coverage under Wind + Hotspots
+  PlannerAlgo algos[6] = {
+      GREEDY_BASELINE, BOUSTROPHEDON_SWEEP, ASTAR_BACKTRACK, DP_HELD_KARP, PROPOSED_FLOW_STC_V3, SA_2OPT_VRA};
+  FieldGrid patchyF = generatePatchyHotspots(42, 11);
+  FieldGrid mazeF = generateTerracedMaze(42, true);
+  FieldGrid slopedF = generateSlopedVra(42, true);
+  bool foundDosage2 = false;
+  for (int i = 0; i < TOTAL_CELLS; ++i) {
+    if (slopedF.demand[i] == 2 && std::abs(slopedF.getDosage(i) - 2.0) < 1e-6) {
+      foundDosage2 = true;
+      break;
+    }
+  }
+  if (!foundDosage2) {
+    std::cerr << "Sloped VRA / hotspot dosageTenths mismatch\n";
+    return 1;
+  }
+  for (int a = 0; a < 6; ++a) {
     MissionOptions opts;
     opts.algorithm = algos[a];
     opts.wind = {EAST, 0.30};
     auto m1 = runCoverageMission(openF, opts);
     auto m2 = runCoverageMission(orchF, opts);
-    if (!m1.isComplete || !m2.isComplete) {
+    auto m3 = runCoverageMission(patchyF, opts);
+    auto m4 = runCoverageMission(mazeF, opts);
+    auto m5 = runCoverageMission(slopedF, opts);
+    if (!m1.isComplete || !m2.isComplete || !m3.isComplete || !m4.isComplete || !m5.isComplete) {
       std::cerr << "Incomplete coverage for " << algoName(algos[a]) << "\n";
       return 1;
     }
   }
-  std::cout << "[OK] All 5 DAA algorithms achieved 100.0% coverage (Open & Orchard, Wind=0.30)\n";
+  std::cout << "[OK] All 6 DAA algorithms achieved 100.0% coverage across all 5 topologies\n";
 
   // 5. Dynamic Mid-Mission UAV Fault Recovery
   MissionOptions faultOpts;
@@ -92,21 +109,28 @@ static int runVerify() {
 }
 
 static void runBenchmark(int numSeeds, bool csvMode) {
-  PlannerAlgo algos[5] = {
-      GREEDY_BASELINE, DIJKSTRA_SWEEP, ASTAR_BACKTRACK, DP_HELD_KARP, PROPOSED_FLOW_STC_V3};
+  PlannerAlgo algos[6] = {
+      GREEDY_BASELINE, BOUSTROPHEDON_SWEEP, ASTAR_BACKTRACK, DP_HELD_KARP, PROPOSED_FLOW_STC_V3, SA_2OPT_VRA};
 
   if (csvMode) {
     std::cout << "topology,algorithm,coverage_pct,avg_energy,saved_pct,avg_turns90,revisit_pct,hover_ticks,hotspot_latency,makespan_ticks,avg_cpu_ms\n";
   }
 
-  for (int topo = 0; topo < 2; ++topo) {
-    const char* tName = topo == 0 ? "OPEN_ACREAGE" : "STRUCTURED_ORCHARD";
-    double sumCov[5] = {}, sumE[5] = {}, sumT[5] = {}, sumRev[5] = {}, sumHov[5] = {}, sumHot[5] = {}, sumMake[5] = {}, sumCpu[5] = {};
+  const char* topoNames[5] = {
+      "OPEN_ACREAGE", "STRUCTURED_ORCHARD", "PATCHY_HOTSPOTS", "TERRACED_MAZE", "SLOPED_VRA_TERRAIN"};
+
+  for (int topo = 0; topo < 5; ++topo) {
+    const char* tName = topoNames[topo];
+    double sumCov[6] = {}, sumE[6] = {}, sumT[6] = {}, sumRev[6] = {}, sumHov[6] = {}, sumHot[6] = {}, sumMake[6] = {}, sumCpu[6] = {};
 
     for (int s = 1; s <= numSeeds; ++s) {
-      FieldGrid g = topo == 0 ? generateOpenAcreage(static_cast<uint32_t>(s), 8, true)
-                              : generateStructuredOrchard(static_cast<uint32_t>(s), 3, 0.35, 2, true);
-      for (int a = 0; a < 5; ++a) {
+      uint32_t us = static_cast<uint32_t>(s);
+      FieldGrid g = topo == 0 ? generateOpenAcreage(us, 5, true)
+                  : topo == 1 ? generateStructuredOrchard(us, 3, 0.35, 2, true)
+                  : topo == 2 ? generatePatchyHotspots(us, 11)
+                  : topo == 3 ? generateTerracedMaze(us, true)
+                              : generateSlopedVra(us, true);
+      for (int a = 0; a < 6; ++a) {
         MissionOptions opts;
         opts.algorithm = algos[a];
         opts.wind = {EAST, 0.30};
@@ -138,7 +162,7 @@ static void runBenchmark(int numSeeds, bool csvMode) {
       std::cout << std::string(91, '-') << "\n";
     }
 
-    for (int a = 0; a < 5; ++a) {
+    for (int a = 0; a < 6; ++a) {
       double avgCov = sumCov[a] / numSeeds;
       double avgE = sumE[a] / numSeeds;
       double saved = ((baseE - avgE) / baseE) * 100.0;
@@ -204,10 +228,17 @@ static void runCompareJson(const std::string& topo,
                            double battery,
                            int tank,
                            int fleetSize,
-                           const std::string& docksArg) {
-  FieldGrid g = (topo == "OPEN_ACREAGE")
-                    ? generateOpenAcreage(seed, 8, true)
-                    : generateStructuredOrchard(seed, 3, 0.35, 2, true);
+                           const std::string& docksArg,
+                           double slopeClimb = 0.9,
+                           double payloadFactor = 0.28,
+                           int sparsePylons = 5,
+                           int rowSpacing = 3,
+                           double passageFreq = 0.35) {
+  FieldGrid g = (topo == "OPEN_ACREAGE")      ? generateOpenAcreage(seed, sparsePylons, true)
+              : (topo == "PATCHY_HOTSPOTS")   ? generatePatchyHotspots(seed, 11)
+              : (topo == "TERRACED_MAZE")     ? generateTerracedMaze(seed, true)
+              : (topo == "SLOPED_VRA_TERRAIN")? generateSlopedVra(seed, true)
+                                              : generateStructuredOrchard(seed, rowSpacing, passageFreq, 2, true);
   if (!docksArg.empty() && docksArg != "CORNERS") {
     auto customHubs = parseDocksArg(docksArg);
     // Clear 1-cell clearance ring around custom docks matching TS environments
@@ -227,19 +258,21 @@ static void runCompareJson(const std::string& topo,
     g.setDockHubs(customHubs);
   }
 
-  PlannerAlgo algos[5] = {
-      GREEDY_BASELINE, DIJKSTRA_SWEEP, ASTAR_BACKTRACK, DP_HELD_KARP, PROPOSED_FLOW_STC_V3};
+  PlannerAlgo algos[6] = {
+      GREEDY_BASELINE, BOUSTROPHEDON_SWEEP, ASTAR_BACKTRACK, DP_HELD_KARP, PROPOSED_FLOW_STC_V3, SA_2OPT_VRA};
 
   std::cout << "[";
   double baseE = 0.0;
   double baseT = 0.0;
-  for (int a = 0; a < 5; ++a) {
+  for (int a = 0; a < 6; ++a) {
     MissionOptions opts;
     opts.algorithm = algos[a];
     opts.fleetSize = fleetSize;
     opts.wind = {static_cast<uint8_t>(windDir & 3), windStrength};
     opts.energy.batteryCapacity = battery;
     opts.energy.tankCapacity = tank;
+    opts.energy.slopeClimbEnergy = slopeClimb;
+    opts.energy.payloadWeightFactor = payloadFactor;
     auto m = runCoverageMission(g, opts);
     if (a == 0) {
       baseE = m.totalEnergy;
@@ -259,6 +292,7 @@ static void runCompareJson(const std::string& topo,
               << "\"coveredCropCells\":" << m.coveredCropCells << ","
               << "\"coveragePercent\":" << m.coveragePercent << ","
               << "\"totalEnergy\":" << m.totalEnergy << ","
+              << "\"sprayEfficiencyPercent\":" << m.sprayEfficiencyPercent << ","
               << "\"totalSteps\":" << m.totalSteps << ","
               << "\"totalTurns90\":" << m.totalTurns90 << ","
               << "\"revisitedSteps\":" << m.revisitedSteps << ","
@@ -306,7 +340,13 @@ int main(int argc, char** argv) {
     int tank = std::atoi(argv[7]);
     int fleet = argc >= 9 ? std::atoi(argv[8]) : 4;
     std::string docksArg = argc >= 10 ? argv[9] : "CORNERS";
-    runCompareJson(topo, seed, windDir, windStr, bat, tank, fleet, docksArg);
+    double slopeClimb = argc >= 11 ? std::atof(argv[10]) : 0.9;
+    double payloadFactor = argc >= 12 ? std::atof(argv[11]) : 0.28;
+    int sparsePylons = argc >= 13 ? std::atoi(argv[12]) : 5;
+    int rowSpacing = argc >= 14 ? std::atoi(argv[13]) : 3;
+    double passageFreq = argc >= 15 ? std::atof(argv[14]) : 0.35;
+    runCompareJson(topo, seed, windDir, windStr, bat, tank, fleet, docksArg,
+                   slopeClimb, payloadFactor, sparsePylons, rowSpacing, passageFreq);
     return 0;
   }
   printUsage();

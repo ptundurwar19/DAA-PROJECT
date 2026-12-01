@@ -10,21 +10,99 @@ export const TOTAL_CELLS = GRID_WIDTH * GRID_HEIGHT; // 1600
 export const DOCK_SIZE = 3; // 3x3 hubs in all 4 corners
 
 export enum CellType {
-  UNCOV_CROP = 0,   // Untreated, unvisited crop canopy (Demand = 1)
-  OBSTACLE = 1,     // Static physical barrier: tree trunk, irrigation tower, pylon (Cost = Inf)
-  DOCKING_HUB = 2,  // Launch, recharging, chemical refill depot (3x3 blocks in all 4 corners)
+  UNCOV_CROP = 0,   // Untreated, unvisited crop canopy (Demand = 0.5..3.0)
+  OBSTACLE = 1,     // Static physical barrier / No-Fly Zone / Protected Exclusion Plant (Cost = Inf)
+  DOCKING_HUB = 2,  // Launch, recharging, chemical refill depot (3x3 blocks)
   FLIGHT_TRAIL = 3, // Dynamic outbound path of active UAV sortie
   TREATED_CROP = 4, // Enclosed, fully treated crop zone (Demand = 0)
+  FALLOW = 5,       // Traversable bare soil / farm track / buffer zone (no spray needed)
+  PRE_TREATED = 6,  // Already sprayed or healthy non-target crop (valve-off transit when allowed)
 }
 
-export type CellValue = 0 | 1 | 2 | 3 | 4;
+export enum ObstacleKind {
+  NONE = 0,
+  TREE_CANOPY = 1,     // Orchard hedgerows, windbreaks, tall mature trees
+  INFRASTRUCTURE = 2,  // Irrigation pylons, towers, farm buildings
+  TERRAIN_ROCK = 3,    // Retaining walls, boulders, ridge outcrops
+  NO_FLY_ZONE = 4,     // User-drawn / dynamic keep-out No-Fly Zone
+  PROTECTED_PLANT = 5, // Protected / already-sprayed crop exclusion
+}
+
+export const OBSTACLE_KIND_META: Record<
+  Exclude<ObstacleKind, ObstacleKind.NONE>,
+  { label: string; shortLabel: string; color: string; accent: string }
+> = {
+  [ObstacleKind.NO_FLY_ZONE]: {
+    label: 'No-Fly Zone (NFZ)',
+    shortLabel: 'NFZ',
+    color: '#991b1b',
+    accent: '#ef4444',
+  },
+  [ObstacleKind.TREE_CANOPY]: {
+    label: 'Tree / Hedgerow',
+    shortLabel: 'Tree',
+    color: '#15803d',
+    accent: '#a16207',
+  },
+  [ObstacleKind.INFRASTRUCTURE]: {
+    label: 'Pylon / Building',
+    shortLabel: 'Pylon',
+    color: '#475569',
+    accent: '#cbd5e1',
+  },
+  [ObstacleKind.TERRAIN_ROCK]: {
+    label: 'Boulder / Wall',
+    shortLabel: 'Rock',
+    color: '#57534e',
+    accent: '#d6d3d1',
+  },
+  [ObstacleKind.PROTECTED_PLANT]: {
+    label: 'Protected / Sprayed Plant',
+    shortLabel: 'Protected',
+    color: '#075985',
+    accent: '#38bdf8',
+  },
+};
+
+export type CellValue = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+export type ChemicalMode = 'FERTILIZER' | 'PESTICIDE' | 'WEEDICIDE';
+export type ExclusionPolicy = 'STRICT_OBSTACLE' | 'VALVE_OFF_TRANSIT';
+export type ObstacleFlightRule = 'STRICT' | 'OVERFLY_LOW';
+export type ScoutProfile =
+  | 'NITROGEN_GRADIENT'
+  | 'BLIGHT_OUTBREAK'
+  | 'INTER_ROW_WEEDS'
+  | 'MIXED_ORCHARD_SCAN';
+
+export interface ScoutCellTelemetry {
+  ndvi: number;              // 0.15 .. 0.95 (crop vigor)
+  nitrogenDeficit: number;   // 0 = sufficient, 1 = mild, 2 = severe
+  pestSeverity: number;      // 0 = healthy, 1 = mild, 2 = moderate, 3 = severe blight
+  weedDensity: number;       // 0 = clean, 1 = light weeds, 2 = dense weeds
+  canopyHeight: number;      // meters (0.2 .. 4.5m; >= 3.0m tall tree/barrier)
+  alreadySprayed: boolean;   // previously sprayed within re-entry interval
+  isCropPlant: boolean;      // true = cultivated crop plant, false = track/weed/open soil
+}
+
+export interface FieldScoutMap {
+  profile: ScoutProfile;
+  seed: number;
+  cells: ScoutCellTelemetry[]; // length 1600 (y * 40 + x)
+}
 
 export interface Coordinates {
   x: number;
   y: number;
 }
 
-export type TopologyType = 'OPEN_ACREAGE' | 'STRUCTURED_ORCHARD';
+export type TopologyType =
+  | 'OPEN_ACREAGE'
+  | 'STRUCTURED_ORCHARD'
+  | 'PATCHY_HOTSPOTS'
+  | 'TERRACED_MAZE'
+  | 'SLOPED_VRA_TERRAIN'
+  | 'CUSTOM_FIELD';
 
 export type DockLayoutPreset =
   | 'CORNERS'
@@ -96,6 +174,9 @@ export interface FieldStatistics {
   totalCells: number;
   uncoveredCrop: number;
   uncoveredCropPercent: number;
+  fallowCells: number;
+  preTreatedCells: number;
+  protectedPlantObstacles: number;
   obstacles: number;
   obstaclePercent: number;
   dockingHubs: number;
@@ -103,6 +184,12 @@ export interface FieldStatistics {
   treatedCrop: number;
   flightTrails: number;
   traversableCells: number;
+  hotspotCells: number;
+  denseCanopyCells: number;
+  lightDoseCells: number;
+  totalSprayDemand: number;
+  maxElevation: number;
+  avgElevation: number;
 }
 
 export interface ConnectivityValidationResult {

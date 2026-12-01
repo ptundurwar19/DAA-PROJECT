@@ -1,11 +1,13 @@
 /**
- * V3 Research types, anisotropic wind-drift energy model, and telemetry structures
- * for Energy-Aware Multi-UAV Coverage Path Planning (CS3212 DAA).
+ * V5 Research types, multi-factor agricultural physics model (wind anisotropy,
+ * terrain slope climb, payload mass coupling, variable-rate spray drift),
+ * GCS commands, and telemetry structures for Multi-UAV Precision Agriculture (CS3212 DAA).
  * STRICT CONSTRAINT: ZERO React or DOM dependencies.
  */
 
-import { Coordinates, DOCKING_HUBS, DockLayoutPreset } from './types';
+import { Coordinates, DOCKING_HUBS, DockLayoutPreset, TopologyType } from './types';
 
+export type AppTopTab = 'SINGLE' | 'FLEET' | 'BENCHMARK';
 export type SimulationMode = 'FLEET' | 'RACE';
 export type FleetSize = 1 | 2 | 3 | 4;
 
@@ -32,16 +34,20 @@ export const HEADING_DELTAS: readonly [number, number][] = [
 
 export type PlannerAlgorithm =
   | 'GREEDY_BASELINE'
-  | 'DIJKSTRA_SWEEP'
+  | 'BOUSTROPHEDON_SWEEP'
   | 'ASTAR_BACKTRACK'
   | 'DP_HELD_KARP'
-  | 'PROPOSED_FLOW_STC_V3';
+  | 'PROPOSED_FLOW_STC_V3'
+  | 'SA_2OPT_VRA';
 
 export interface AlgorithmMetadata {
   id: PlannerAlgorithm;
   name: string;
   shortName: string;
   syllabusTag: string;
+  timeComplexity: string;
+  bestForTopology: TopologyType;
+  bestForLabel: string;
   description: string;
 }
 
@@ -51,48 +57,87 @@ export const ALGORITHM_CATALOG: Record<PlannerAlgorithm, AlgorithmMetadata> = {
     name: 'Greedy Nearest-Frontier + BFS Return',
     shortName: 'Greedy',
     syllabusTag: 'Unit I & IV (Baseline)',
+    timeComplexity: 'O(V + E) per step',
+    bestForTopology: 'OPEN_ACREAGE',
+    bestForLabel: 'Baseline Reference',
     description:
-      'Uncoordinated nearest-uncovered neighbor with unweighted BFS dock return. High turn, wind, and revisit overhead.',
+      'Uncoordinated nearest-uncovered neighbor with unweighted BFS return. Fast local heuristic used as reference baseline.',
   },
-  DIJKSTRA_SWEEP: {
-    id: 'DIJKSTRA_SWEEP',
-    name: 'Boustrophedon Lawnmower + Dijkstra Bypass',
-    shortName: 'Dijkstra Sweep',
-    syllabusTag: 'Unit I & IV',
+  BOUSTROPHEDON_SWEEP: {
+    id: 'BOUSTROPHEDON_SWEEP',
+    name: 'Adaptive Boustrophedon Lawnmower + Dijkstra Bypass',
+    shortName: 'Lawnmower',
+    syllabusTag: 'Unit I & IV (Sweeping)',
+    timeComplexity: 'O(V log V)',
+    bestForTopology: 'OPEN_ACREAGE',
+    bestForLabel: 'Open Flat Acreage',
     description:
-      'Fixed vertical lawnmower sweep over Voronoi sectors using unweighted shortest-path bypass without wind/turn alignment.',
+      'Replaces naive fixed-vertical sweep: selects crosswind/long-axis boustrophedon strips with minimal 180° turns and Dijkstra obstacle bypass.',
   },
   ASTAR_BACKTRACK: {
     id: 'ASTAR_BACKTRACK',
-    name: 'Wind/Turn-Penalized A* + DFS Backtrack',
-    shortName: 'A* + Backtrack',
-    syllabusTag: 'Unit I & IV (Search)',
+    name: 'Wall-Follow DFS + Wind/Slope State-Space A*',
+    shortName: 'A* Corridor',
+    syllabusTag: 'Unit I & II (Search)',
+    timeComplexity: 'O(4V log 4V)',
+    bestForTopology: 'TERRACED_MAZE',
+    bestForLabel: 'Terraced Obstacle Maze',
     description:
-      'State-space (x,y,heading) A* search with wind anisotropy and DFS dead-end backtracking.',
+      'Degree-aware wall-hugging DFS exploration paired with (x,y,heading) wind/slope A* frontier jumps to conquer non-convex mazes and alcoves.',
   },
   DP_HELD_KARP: {
     id: 'DP_HELD_KARP',
-    name: 'Held-Karp Bitmask TSP DP + Knapsack Sortie',
-    shortName: 'DP Held-Karp',
-    syllabusTag: 'Unit III & VI (Exact DP)',
+    name: '0/1 Knapsack Sortie + Held-Karp Bitmask TSP DP',
+    shortName: 'DP Knapsack+TSP',
+    syllabusTag: 'Unit III (Exact DP)',
+    timeComplexity: 'O(K²·2^K + K·W)',
+    bestForTopology: 'PATCHY_HOTSPOTS',
+    bestForLabel: 'Patchy Spot-Spray Hotspots',
     description:
-      'Exact O(K^2 * 2^K) bitmask TSP ordering over sector super-clusters with priority-aware start scoring.',
+      'Decomposes crop islands into patches, packs priority hotspots per tank sortie via 0/1 Knapsack DP, and sequences patches via exact Held-Karp TSP DP.',
   },
   PROPOSED_FLOW_STC_V3: {
     id: 'PROPOSED_FLOW_STC_V3',
-    name: 'Flow-Balanced Wind-STC v3 + Contention Guard',
-    shortName: 'Proposed v3',
-    syllabusTag: 'Units I-VI (Novel)',
+    name: 'Edmonds-Karp Flow-Balanced Wind-STC + Contention Guard',
+    shortName: 'Flow-STC v3',
+    syllabusTag: 'Units I–VI (Multi-UAV)',
+    timeComplexity: 'O(V·E² + V log V)',
+    bestForTopology: 'STRUCTURED_ORCHARD',
+    bestForLabel: 'Structured Tree Orchard',
     description:
-      'Edmonds-Karp flow balancing, crosswind-aligned outward-inward strips, O(1) Reverse-Dijkstra oracle, dock contention routing, and fault recovery.',
+      'Edmonds-Karp flow-balanced sector partitioning, crosswind outward-inward strips, O(1) Reverse-Dijkstra oracle, dock queue routing, and fault recovery.',
+  },
+  SA_2OPT_VRA: {
+    id: 'SA_2OPT_VRA',
+    name: 'Simulated Annealing 2-Opt Multi-Factor VRA Solver',
+    shortName: 'SA 2-Opt VRA',
+    syllabusTag: 'Unit VI (Metaheuristic)',
+    timeComplexity: 'O(I · S + V log V)',
+    bestForTopology: 'SLOPED_VRA_TERRAIN',
+    bestForLabel: 'Sloped Terrain & VRA Canopy',
+    description:
+      'Optimizes contour strip ordering & direction via 2-Opt Simulated Annealing over coupled elevation climb, payload weight, wind drift, and VRA spray priority.',
   },
 };
+
+export const ALL_ALGORITHMS: PlannerAlgorithm[] = [
+  'GREEDY_BASELINE',
+  'BOUSTROPHEDON_SWEEP',
+  'ASTAR_BACKTRACK',
+  'DP_HELD_KARP',
+  'PROPOSED_FLOW_STC_V3',
+  'SA_2OPT_VRA',
+];
 
 export interface WindConfig {
   /** Direction wind blows TOWARD (0=N, 1=E, 2=S, 3=W) */
   windDirection: Heading;
   /** 0.0 = calm, 0.30 = moderate wind drift asymmetry */
   windStrength: number;
+  /** Optional dynamic wind shift at tick 80 */
+  shiftAtTick?: number;
+  shiftedDirection?: Heading;
+  shiftedStrength?: number;
 }
 
 export const DEFAULT_WIND_CONFIG: WindConfig = {
@@ -114,10 +159,13 @@ export interface EnergyConfig {
   turnEnergy: number;
   sprayEnergy: number;
   hoverEnergy: number;
+  slopeClimbEnergy: number;
+  payloadWeightFactor: number;
   batteryCapacity: number;
   tankCapacity: number;
   rechargeTicks: number;
   dockPadCapacity: number;
+  cellSizeMeters: number;
 }
 
 export const DEFAULT_ENERGY_CONFIG: EnergyConfig = {
@@ -125,13 +173,79 @@ export const DEFAULT_ENERGY_CONFIG: EnergyConfig = {
   turnEnergy: 1.5,
   sprayEnergy: 0.25,
   hoverEnergy: 0.8,
-  batteryCapacity: 160,
+  slopeClimbEnergy: 0.9,
+  payloadWeightFactor: 0.28,
+  batteryCapacity: 170,
   tankCapacity: 80,
   rechargeTicks: 3,
   dockPadCapacity: 1,
+  cellSizeMeters: 5,
 };
 
-export type UAVStatus = 'COVERING' | 'RETURNING' | 'RECHARGING' | 'COMPLETED' | 'FAULTED';
+export function computeStepEnergyBreakdown(
+  fromElev: number,
+  toElev: number,
+  turns: number,
+  moveHeading: Heading,
+  tankRatio: number,
+  sprayDemand: number,
+  energyConfig: EnergyConfig,
+  wind: WindConfig
+): {
+  total: number;
+  baseMove: number;
+  windDelta: number;
+  turnCost: number;
+  slopeCost: number;
+  payloadCost: number;
+  sprayCost: number;
+} {
+  const baseMove = energyConfig.moveEnergy;
+  const windMult = windMoveMultiplier(moveHeading, wind);
+  const windDelta = baseMove * (windMult - 1.0);
+  const dz = toElev - fromElev;
+  const rawSlope =
+    dz > 0
+      ? energyConfig.slopeClimbEnergy * dz
+      : dz < 0
+      ? -0.15 * energyConfig.slopeClimbEnergy * Math.abs(dz)
+      : 0;
+  const baseFlight = Math.max(0.35 * baseMove, baseMove * windMult + rawSlope);
+  const payloadCost = baseFlight * energyConfig.payloadWeightFactor * Math.max(0, Math.min(1, tankRatio));
+  const turnCost = turns * energyConfig.turnEnergy;
+  const sprayCost = sprayDemand > 0 ? energyConfig.sprayEnergy * sprayDemand : 0;
+  const total = baseFlight + payloadCost + turnCost + sprayCost;
+
+  return {
+    total,
+    baseMove,
+    windDelta,
+    turnCost,
+    slopeCost: rawSlope,
+    payloadCost,
+    sprayCost,
+  };
+}
+
+export type UAVStatus = 'COVERING' | 'RETURNING' | 'RECHARGING' | 'HOLDING' | 'COMPLETED' | 'FAULTED';
+
+export type UavCommandType = 'RTL' | 'HOLD' | 'RESUME' | 'HOTSPOT_RUSH' | 'FAULT';
+
+export interface UavCommand {
+  tick: number;
+  uavId: number;
+  type: UavCommandType;
+}
+
+export interface EnergyBreakdown {
+  move: number;
+  wind: number;
+  turn: number;
+  slope: number;
+  payload: number;
+  spray: number;
+  hover: number;
+}
 
 export interface UAVSnapshot {
   id: number;
@@ -140,6 +254,7 @@ export interface UAVSnapshot {
   color: string;
   position: Coordinates;
   heading: Heading;
+  elevation: number;
   battery: number;
   maxBattery: number;
   tank: number;
@@ -161,9 +276,15 @@ export interface SimulationFrame {
   activeTrailIndices: number[];
   coveredCropCells: number;
   totalCropCells: number;
+  hotspotsCovered: number;
+  hotspotsTotal: number;
+  sprayDispensedUnits: number;
+  driftLossUnits: number;
   totalEnergy: number;
   totalTurns90: number;
   hoverWaitTicks: number;
+  energyBreakdown: EnergyBreakdown;
+  activeWind: { windDirection: Heading; windStrength: number };
 }
 
 export interface MissionMetrics {
@@ -172,7 +293,13 @@ export interface MissionMetrics {
   totalCropCells: number;
   coveredCropCells: number;
   coveragePercent: number;
+  hotspotsTotal: number;
+  hotspotsCovered: number;
   totalEnergy: number;
+  energyBreakdown: EnergyBreakdown;
+  sprayDispensedUnits: number;
+  driftLossUnits: number;
+  sprayEfficiencyPercent: number;
   totalSteps: number;
   totalTurns90: number;
   revisitedSteps: number;

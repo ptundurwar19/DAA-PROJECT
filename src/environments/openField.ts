@@ -6,7 +6,7 @@
  */
 
 import { FieldGrid } from '../simulation/FieldGrid';
-import { CellType, DockingHubConfig } from '../simulation/types';
+import { CellType, DockingHubConfig, ObstacleKind } from '../simulation/types';
 import { SeededRNG } from '../simulation/rng';
 import { validateFieldConnectivity } from '../simulation/connectivity';
 import { stampPestHotspots } from './hotspotField';
@@ -71,7 +71,7 @@ export function generateOpenAcreage(options: OpenFieldOptions): FieldGrid {
     }
 
     if (!hasAdjacentObstacle) {
-      grid.setCell(x, y, CellType.OBSTACLE);
+      grid.setCell(x, y, CellType.OBSTACLE, ObstacleKind.INFRASTRUCTURE);
       placed++;
     }
   }

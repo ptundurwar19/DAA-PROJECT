@@ -19,18 +19,51 @@ function cppEngineBridgePlugin(): Plugin {
         }
 
         const url = new URL(req.url || '/', 'http://localhost');
+        const parseIntParam = (key: string, fallback: number): string => {
+          const raw = url.searchParams.get(key);
+          if (raw === null) return String(fallback);
+          const n = parseInt(raw, 10);
+          return String(Number.isFinite(n) ? n : fallback);
+        };
+        const parseFloatParam = (key: string, fallback: number): string => {
+          const raw = url.searchParams.get(key);
+          if (raw === null) return String(fallback);
+          const n = parseFloat(raw);
+          return String(Number.isFinite(n) ? n : fallback);
+        };
+
         const topology = url.searchParams.get('topology') || 'STRUCTURED_ORCHARD';
-        const seed = String(parseInt(url.searchParams.get('seed') || '42', 10) || 42);
-        const windDir = String(parseInt(url.searchParams.get('windDir') || '1', 10) || 0);
-        const windStrength = String(parseFloat(url.searchParams.get('windStrength') || '0.3') || 0);
-        const battery = String(parseFloat(url.searchParams.get('battery') || '160') || 160);
-        const tank = String(parseInt(url.searchParams.get('tank') || '80', 10) || 80);
-        const fleet = String(parseInt(url.searchParams.get('fleet') || '4', 10) || 4);
+        const seed = parseIntParam('seed', 42);
+        const windDir = parseIntParam('windDir', 1);
+        const windStrength = parseFloatParam('windStrength', 0.3);
+        const battery = parseFloatParam('battery', 170);
+        const tank = parseIntParam('tank', 80);
+        const fleet = parseIntParam('fleet', 4);
         const docks = url.searchParams.get('docks') || 'CORNERS';
+        const slope = parseFloatParam('slope', 0.9);
+        const payload = parseFloatParam('payload', 0.28);
+        const pylons = parseIntParam('pylons', 5);
+        const rowSpacing = parseIntParam('rowSpacing', 3);
+        const passageFreq = parseFloatParam('passageFreq', 0.35);
 
         execFile(
           exePath,
-          ['--compare-json', topology, seed, windDir, windStrength, battery, tank, fleet, docks],
+          [
+            '--compare-json',
+            topology,
+            seed,
+            windDir,
+            windStrength,
+            battery,
+            tank,
+            fleet,
+            docks,
+            slope,
+            payload,
+            pylons,
+            rowSpacing,
+            passageFreq,
+          ],
           { timeout: 10000 },
           (err, stdout) => {
             res.setHeader('Content-Type', 'application/json');

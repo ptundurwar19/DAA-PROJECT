@@ -1,13 +1,14 @@
 /**
- * V3 Multi-UAV Coverage Path Planning Simulation Engine (CS3212 DAA).
- * Implements 5 paradigms under Wind Anisotropy, Pest Hotspot Priority/Demand,
- * Dock Pad Contention (Hover Penalty), and Dynamic Fault / Live NFZ Recovery:
+ * V5 Multi-UAV Coverage Path Planning Simulation Engine (CS3212 DAA).
+ * Implements 6 finalized DAA paradigms under Wind Anisotropy, Terrain Slope Climb,
+ * Payload-Mass Battery Coupling, Variable-Rate Canopy / Pest Hotspots,
+ * Dock Pad Contention, Dynamic Fault / NFZ / Wind-Shift Events, and Live GCS Commands:
  *   1. GREEDY_BASELINE      : Uncoordinated nearest-frontier + BFS return
- *   2. DIJKSTRA_SWEEP       : Lawnmower sweep + unweighted Dijkstra bypass
- *   3. ASTAR_BACKTRACK      : Wind/Turn-penalized A* + DFS backtracking escape
- *   4. DP_HELD_KARP         : Exact O(K^2 * 2^K) Held-Karp Bitmask TSP DP
- *   5. PROPOSED_FLOW_STC_V3 : Edmonds-Karp flow balancing + Crosswind Outward-Inward strips +
- *                             O(1) Reverse-Dijkstra oracle + Contention-aware docking + Fault recovery
+ *   2. BOUSTROPHEDON_SWEEP  : Adaptive crosswind/aspect Lawnmower + Dijkstra bypass
+ *   3. ASTAR_BACKTRACK      : Wall-hugging degree-aware DFS + Wind/Slope State-Space A*
+ *   4. DP_HELD_KARP         : Connected-Patch 0/1 Knapsack Sortie + Held-Karp Bitmask TSP DP
+ *   5. PROPOSED_FLOW_STC_V3 : Edmonds-Karp flow balancing + crosswind STC + Contention Guard
+ *   6. SA_2OPT_VRA          : Simulated Annealing 2-Opt multi-factor VRA contour optimizer
  *
  * STRICT CONSTRAINT: Pure TypeScript; ZERO React/DOM dependencies.
  */
@@ -25,13 +26,19 @@ import {
   computeDockMinCutEdmondsKarp,
 } from './maxFlow';
 import { buildHeldKarpClusterTour } from './dpSortie';
-import { buildSimpleBoustrophedonTour, buildSTCSectorWaypoints } from './stc';
+import {
+  buildAdaptiveBoustrophedonTour,
+  buildSA2OptVRATour,
+  buildSTCSectorWaypoints,
+} from './stc';
 import { CellType, Coordinates, TOTAL_CELLS } from './types';
 import {
   ALGORITHM_CATALOG,
+  ALL_ALGORITHMS,
   BenchmarkComparisonRow,
   DEFAULT_ENERGY_CONFIG,
   DEFAULT_WIND_CONFIG,
+  EnergyBreakdown,
   EnergyConfig,
   FleetSize,
   HEADING_DELTAS,
@@ -43,13 +50,16 @@ import {
   UAVSnapshot,
   UAVStatus,
   UAV_COLORS,
+  UavCommand,
   WindConfig,
+  computeStepEnergyBreakdown,
   countTurns90,
   windMoveMultiplier,
 } from './plannerTypes';
 
 interface UAVRuntime {
   id: number;
+  homeDockIndex: number;
   dockId: 'TL' | 'TR' | 'BL' | 'BR';
   name: string;
   color: string;
@@ -77,15 +87,15 @@ interface UAVRuntime {
 export interface RunMissionOptions {
   algorithm: PlannerAlgorithm;
   fleetSize?: FleetSize;
+  dockAssignments?: number[];
   energyConfig?: EnergyConfig;
   windConfig?: WindConfig;
   recordFrames?: boolean;
   maxTicks?: number;
-  /** Optional dynamic mid-mission UAV fault injection */
   faultAtTick?: number;
   faultUavId?: number;
-  /** Optional dynamic No-Fly Zone (NFZ) injection mid-mission */
   dynamicNfz?: { tick: number; cells: Coordinates[] };
+  uavCommands?: UavCommand[];
 }
 
 export function runCoverageMission(
@@ -96,7 +106,7 @@ export function runCoverageMission(
   const algorithm = options.algorithm;
   const fleetSize: FleetSize = options.fleetSize ?? 4;
   const energyConfig = options.energyConfig ?? DEFAULT_ENERGY_CONFIG;
-  const windConfig = options.windConfig ?? DEFAULT_WIND_CONFIG;
+  let activeWind: WindConfig = { ...(options.windConfig ?? DEFAULT_WIND_CONFIG) };
   const recordFrames = options.recordFrames ?? true;
   const maxTicks = options.maxTicks ?? (fleetSize === 1 ? 6500 : 3000);
 
@@ -104,82 +114,133 @@ export function runCoverageMission(
   const hubs = grid.getDockHubs();
 
   let totalCropCells = 0;
+  let hotspotsTotal = 0;
   for (let i = 0; i < TOTAL_CELLS; i++) {
     if (grid.getCellByIndex(i) === CellType.UNCOV_CROP) {
       totalCropCells++;
+      if (grid.getPriorityByIndex(i) > 1) hotspotsTotal++;
     }
   }
 
-  let dockOracle = new DockEnergyOracle(grid, energyConfig, windConfig);
+  let dockOracle = new DockEnergyOracle(grid, energyConfig, activeWind);
   const activeUavs = [0, 1, 2, 3].map((i) => i < fleetSize);
+  const uavHomeDocks = [0, 1, 2, 3].map((i) =>
+    Math.max(0, Math.min(hubs.length - 1, options.dockAssignments?.[i] ?? i))
+  );
 
-  let sectorOwner =
-    algorithm === 'PROPOSED_FLOW_STC_V3'
-      ? assignFlowBalancedSectors(grid, activeUavs)
-      : assignVoronoiSectors(grid, activeUavs);
+  const useFlowBalance =
+    algorithm === 'PROPOSED_FLOW_STC_V3' ||
+    algorithm === 'SA_2OPT_VRA' ||
+    algorithm === 'BOUSTROPHEDON_SWEEP';
+
+  let sectorOwner = useFlowBalance
+    ? assignFlowBalancedSectors(grid, activeUavs, uavHomeDocks)
+    : assignVoronoiSectors(grid, activeUavs, uavHomeDocks);
 
   const initialSectorOwner = new Int8Array(sectorOwner);
   const bottleneckIndices = recordFrames
     ? computeDockMinCutEdmondsKarp(grid).bottleneckCellIndices
     : [];
 
-  const uavs: UAVRuntime[] = hubs
-    .slice(0, fleetSize)
-    .map((hub, idx) => {
-      const startPos = { ...hub.centerCoordinates };
-      let waypointQueue: Coordinates[] = [];
-      if (algorithm === 'PROPOSED_FLOW_STC_V3') {
-        waypointQueue = buildSTCSectorWaypoints(grid, sectorOwner, idx, startPos, windConfig);
-      } else if (algorithm === 'DIJKSTRA_SWEEP') {
-        waypointQueue = buildSimpleBoustrophedonTour(grid, sectorOwner, idx, startPos);
-      } else if (algorithm === 'DP_HELD_KARP') {
-        waypointQueue = buildHeldKarpClusterTour(
-          grid,
-          sectorOwner,
-          idx,
-          startPos,
-          energyConfig,
-          windConfig
-        );
-      }
+  const buildTourForUav = (
+    uavIdx: number,
+    startPos: Coordinates,
+    wind: WindConfig
+  ): Coordinates[] => {
+    if (algorithm === 'PROPOSED_FLOW_STC_V3') {
+      return buildSTCSectorWaypoints(grid, sectorOwner, uavIdx, startPos, wind);
+    }
+    if (algorithm === 'BOUSTROPHEDON_SWEEP') {
+      return buildAdaptiveBoustrophedonTour(grid, sectorOwner, uavIdx, startPos, wind);
+    }
+    if (algorithm === 'DP_HELD_KARP') {
+      return buildHeldKarpClusterTour(
+        grid,
+        sectorOwner,
+        uavIdx,
+        startPos,
+        energyConfig,
+        wind
+      );
+    }
+    if (algorithm === 'SA_2OPT_VRA') {
+      return buildSA2OptVRATour(grid, sectorOwner, uavIdx, startPos, energyConfig, wind);
+    }
+    return [];
+  };
 
-      return {
-        id: idx,
-        dockId: hub.id,
-        name: `UAV-${hub.name.split(' ')[0]}`,
-        color: UAV_COLORS[hub.id],
-        x: startPos.x,
-        y: startPos.y,
-        heading: INITIAL_UAV_HEADINGS[hub.id],
-        battery: energyConfig.batteryCapacity,
-        tank: energyConfig.tankCapacity,
-        status: totalCropCells === 0 ? 'COMPLETED' : 'COVERING',
-        rechargeTicksLeft: 0,
-        targetDock: idx,
-        stepsTaken: 0,
-        turns90: 0,
-        cellsSprayed: 0,
-        energyConsumed: 0,
-        sorties: 1,
-        hoverWaitTicks: 0,
-        plannedPath: [],
-        waypointQueue,
-        waypointCursor: 0,
-        dfsStack: [grid.getIndex(startPos.x, startPos.y)],
-        fullTrail: [{ ...startPos }],
-      };
-    });
+  const uavSlotNames = ['Alpha', 'Bravo', 'Charlie', 'Delta'];
+  const uavSlotIds: ('TL' | 'TR' | 'BL' | 'BR')[] = ['TL', 'TR', 'BL', 'BR'];
+  const uavs: UAVRuntime[] = [0, 1, 2, 3].slice(0, fleetSize).map((idx) => {
+    const dockIdx = uavHomeDocks[idx];
+    const hub = hubs[dockIdx] ?? hubs[0];
+    const startPos = { ...hub.centerCoordinates };
+    return {
+      id: idx,
+      homeDockIndex: dockIdx,
+      dockId: hub.id,
+      name: `UAV-${uavSlotNames[idx]}`,
+      color: UAV_COLORS[uavSlotIds[idx]],
+      x: startPos.x,
+      y: startPos.y,
+      heading: INITIAL_UAV_HEADINGS[hub.id],
+      battery: energyConfig.batteryCapacity,
+      tank: energyConfig.tankCapacity,
+      status: totalCropCells === 0 ? 'COMPLETED' : 'COVERING',
+      rechargeTicksLeft: 0,
+      targetDock: dockIdx,
+      stepsTaken: 0,
+      turns90: 0,
+      cellsSprayed: 0,
+      energyConsumed: 0,
+      sorties: 1,
+      hoverWaitTicks: 0,
+      plannedPath: [],
+      waypointQueue: buildTourForUav(idx, startPos, activeWind),
+      waypointCursor: 0,
+      dfsStack: [grid.getIndex(startPos.x, startPos.y)],
+      fullTrail: [{ ...startPos }],
+    };
+  });
 
   let coveredCropCells = 0;
+  let hotspotsCovered = 0;
   let revisitedSteps = 0;
   let conflictsResolved = 0;
   let hotspotLatencySum = 0;
   let hotspotSprayedCount = 0;
+  let sprayDispensedUnits = 0;
+  let driftLossUnits = 0;
+  const energyBreakdown: EnergyBreakdown = {
+    move: 0,
+    wind: 0,
+    turn: 0,
+    slope: 0,
+    payload: 0,
+    spray: 0,
+    hover: 0,
+  };
   let tick = 0;
   const frames: SimulationFrame[] = [];
 
   if (recordFrames) {
-    frames.push(createFrame(0, uavs, [], coveredCropCells, totalCropCells, energyConfig));
+    frames.push(
+      createFrame(
+        0,
+        uavs,
+        [],
+        coveredCropCells,
+        totalCropCells,
+        hotspotsCovered,
+        hotspotsTotal,
+        sprayDispensedUnits,
+        driftLossUnits,
+        energyBreakdown,
+        activeWind,
+        energyConfig,
+        grid
+      )
+    );
   }
 
   const dfsVisited = new Uint8Array(TOTAL_CELLS);
@@ -190,36 +251,13 @@ export function runCoverageMission(
   const safetyMargin = energyConfig.moveEnergy * 2.5 + energyConfig.turnEnergy * 2;
 
   const replanSurvivingTours = () => {
-    sectorOwner =
-      algorithm === 'PROPOSED_FLOW_STC_V3' || algorithm === 'DP_HELD_KARP'
-        ? assignFlowBalancedSectors(grid, activeUavs)
-        : assignVoronoiSectors(grid, activeUavs);
+    sectorOwner = useFlowBalance
+      ? assignFlowBalancedSectors(grid, activeUavs, uavHomeDocks)
+      : assignVoronoiSectors(grid, activeUavs, uavHomeDocks);
 
     for (const u of uavs) {
       if (!activeUavs[u.id]) continue;
-      if (algorithm === 'PROPOSED_FLOW_STC_V3') {
-        u.waypointQueue = buildSTCSectorWaypoints(
-          grid,
-          sectorOwner,
-          u.id,
-          { x: u.x, y: u.y },
-          windConfig
-        );
-      } else if (algorithm === 'DIJKSTRA_SWEEP') {
-        u.waypointQueue = buildSimpleBoustrophedonTour(grid, sectorOwner, u.id, {
-          x: u.x,
-          y: u.y,
-        });
-      } else if (algorithm === 'DP_HELD_KARP') {
-        u.waypointQueue = buildHeldKarpClusterTour(
-          grid,
-          sectorOwner,
-          u.id,
-          { x: u.x, y: u.y },
-          energyConfig,
-          windConfig
-        );
-      }
+      u.waypointQueue = buildTourForUav(u.id, { x: u.x, y: u.y }, activeWind);
       u.waypointCursor = 0;
       u.plannedPath = [];
       if (u.status === 'COMPLETED') {
@@ -228,11 +266,84 @@ export function runCoverageMission(
     }
   };
 
+  const cmdMap = new Map<number, UavCommand[]>();
+  if (options.uavCommands) {
+    for (const cmd of options.uavCommands) {
+      if (!cmdMap.has(cmd.tick)) cmdMap.set(cmd.tick, []);
+      cmdMap.get(cmd.tick)!.push(cmd);
+    }
+  }
+
+  const recordSprayOutcome = (
+    idx: number,
+    heading: Heading,
+    stepStats: ReturnType<typeof advanceUAV>
+  ) => {
+    energyBreakdown.move += stepStats.breakdown.baseMove;
+    energyBreakdown.wind += stepStats.breakdown.windDelta;
+    energyBreakdown.turn += stepStats.breakdown.turnCost;
+    energyBreakdown.slope += stepStats.breakdown.slopeCost;
+    energyBreakdown.payload += stepStats.breakdown.payloadCost;
+    energyBreakdown.spray += stepStats.breakdown.sprayCost;
+
+    if (stepStats.sprayed) {
+      coveredCropCells++;
+      sprayDispensedUnits += stepStats.demand;
+      // Crosswind flight keeps swath clean (8% base drift at 100% wind); head/tailwind increases drift (24%)
+      const isCrosswind =
+        activeWind.windStrength > 0 &&
+        (heading & 1) !== (activeWind.windDirection & 1);
+      const driftFrac =
+        activeWind.windStrength * (isCrosswind ? 0.08 : 0.24);
+      driftLossUnits += stepStats.demand * driftFrac;
+
+      if (grid.getPriorityByIndex(idx) > 1) {
+        hotspotsCovered++;
+        hotspotLatencySum += tick;
+        hotspotSprayedCount++;
+      }
+    } else if (stepStats.revisited) {
+      revisitedSteps++;
+    }
+  };
+
+  const tryEnterDockRecharge = (uav: UAVRuntime, dockPadOccupied: number[]) => {
+    const dockedAt = grid.getDockIndexAt(uav.x, uav.y);
+    if (dockedAt >= 0) {
+      uav.targetDock = dockedAt;
+    }
+    if (dockPadOccupied[uav.targetDock] >= energyConfig.dockPadCapacity) {
+      uav.hoverWaitTicks++;
+      uav.energyConsumed += energyConfig.hoverEnergy;
+      uav.battery = Math.max(0, uav.battery - energyConfig.hoverEnergy);
+      energyBreakdown.hover += energyConfig.hoverEnergy;
+    } else {
+      dockPadOccupied[uav.targetDock]++;
+      uav.status = 'RECHARGING';
+      uav.rechargeTicksLeft = energyConfig.rechargeTicks;
+    }
+  };
+
   while (coveredCropCells < totalCropCells && tick < maxTicks) {
     tick++;
     const newlyTreatedIndices: number[] = [];
 
-    // 1. Dynamic UAV Fault Injection (Zero-restart dynamic re-partitioning)
+    // 1. Dynamic Wind Shift Event
+    if (
+      activeWind.shiftAtTick !== undefined &&
+      activeWind.shiftAtTick > 0 &&
+      tick === activeWind.shiftAtTick
+    ) {
+      activeWind = {
+        ...activeWind,
+        windDirection: activeWind.shiftedDirection ?? (((activeWind.windDirection + 1) & 3) as Heading),
+        windStrength: activeWind.shiftedStrength ?? Math.min(0.45, activeWind.windStrength + 0.15),
+      };
+      dockOracle = new DockEnergyOracle(grid, energyConfig, activeWind);
+      replanSurvivingTours();
+    }
+
+    // 2. Dynamic UAV Fault Injection (Zero-restart dynamic re-partitioning)
     if (
       options.faultAtTick !== undefined &&
       options.faultAtTick > 0 &&
@@ -248,23 +359,75 @@ export function runCoverageMission(
       }
     }
 
-    // 2. Dynamic Mid-Mission NFZ Obstacle Injection
+    // 3. Dynamic Mid-Mission NFZ Obstacle Injection
     if (options.dynamicNfz && tick === options.dynamicNfz.tick) {
       let removedCrop = 0;
+      let removedHotspots = 0;
       for (const pt of options.dynamicNfz.cells) {
         if (!grid.isDockZone(pt.x, pt.y) && grid.isInBounds(pt.x, pt.y)) {
           if (grid.getCell(pt.x, pt.y) === CellType.UNCOV_CROP) {
             removedCrop++;
+            if (grid.getPriorityByIndex(grid.getIndex(pt.x, pt.y)) > 1) {
+              removedHotspots++;
+            }
           }
           grid.setCell(pt.x, pt.y, CellType.OBSTACLE);
         }
       }
       totalCropCells = Math.max(coveredCropCells, totalCropCells - removedCrop);
-      dockOracle = new DockEnergyOracle(grid, energyConfig, windConfig);
+      hotspotsTotal = Math.max(hotspotsCovered, hotspotsTotal - removedHotspots);
+      dockOracle = new DockEnergyOracle(grid, energyConfig, activeWind);
       replanSurvivingTours();
     }
 
-    // Track dock pad occupancy (including UAVs already RETURNING to a dock for contention-free routing)
+    // 4. Live GCS Operator Commands
+    const tickCmds = cmdMap.get(tick);
+    if (tickCmds) {
+      for (const cmd of tickCmds) {
+        const u = uavs[cmd.uavId];
+        if (!u || u.status === 'FAULTED') continue;
+        if (cmd.type === 'FAULT') {
+          activeUavs[u.id] = false;
+          u.status = 'FAULTED';
+          u.plannedPath = [];
+          replanSurvivingTours();
+        } else if (cmd.type === 'HOLD') {
+          if (u.status === 'COVERING' || u.status === 'RETURNING') {
+            u.status = 'HOLDING';
+          }
+        } else if (cmd.type === 'RESUME') {
+          if (u.status === 'HOLDING') {
+            u.status = 'COVERING';
+          }
+        } else if (cmd.type === 'RTL') {
+          if (u.status !== 'RECHARGING') {
+            u.status = 'RETURNING';
+            u.plannedPath = [];
+          }
+        } else if (cmd.type === 'HOTSPOT_RUSH') {
+          if (u.status !== 'RECHARGING' && u.tank > 0.05) {
+            const target = findNearestHotspotBFS(grid, { x: u.x, y: u.y });
+            if (target) {
+              const rushPath = findWindTurnPathAStar(
+                grid,
+                { x: u.x, y: u.y },
+                u.heading,
+                target,
+                energyConfig,
+                activeWind,
+                u.tank / Math.max(1, energyConfig.tankCapacity)
+              );
+              if (rushPath && rushPath.path.length > 1) {
+                u.status = 'COVERING';
+                u.plannedPath = rushPath.path.slice(1);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Track dock pad occupancy (including UAVs already RETURNING to a dock)
     const dockLoad = [0, 0, 0, 0];
     const dockPadOccupied = [0, 0, 0, 0];
     for (const u of uavs) {
@@ -277,9 +440,22 @@ export function runCoverageMission(
     }
 
     const reservedNextCell = new Set<number>();
+    for (const u of uavs) {
+      if ((u.status === 'HOLDING' || u.status === 'COMPLETED') && !grid.isDockZone(u.x, u.y)) {
+        reservedNextCell.add(grid.getIndex(u.x, u.y));
+      }
+    }
 
     for (const uav of uavs) {
       if (uav.status === 'COMPLETED' || uav.status === 'FAULTED') continue;
+
+      if (uav.status === 'HOLDING') {
+        uav.hoverWaitTicks++;
+        uav.energyConsumed += energyConfig.hoverEnergy;
+        uav.battery = Math.max(0, uav.battery - energyConfig.hoverEnergy);
+        energyBreakdown.hover += energyConfig.hoverEnergy;
+        continue;
+      }
 
       if (uav.status === 'RECHARGING') {
         uav.rechargeTicksLeft--;
@@ -289,7 +465,7 @@ export function runCoverageMission(
           uav.sorties++;
           uav.status = 'COVERING';
           uav.plannedPath = [];
-          uav.waypointCursor = 0;
+          // Keep uav.waypointCursor intact so precomputed TSP / STC / SA tours resume where they left off!
         }
         continue;
       }
@@ -297,75 +473,63 @@ export function runCoverageMission(
       if (uav.status === 'RETURNING') {
         if (uav.plannedPath.length === 0) {
           if (grid.getCell(uav.x, uav.y) === CellType.DOCKING_HUB) {
-            if (dockPadOccupied[uav.targetDock] >= energyConfig.dockPadCapacity) {
-              uav.hoverWaitTicks++;
-              uav.energyConsumed += energyConfig.hoverEnergy;
-              uav.battery = Math.max(0, uav.battery - energyConfig.hoverEnergy);
-            } else {
-              dockPadOccupied[uav.targetDock]++;
-              uav.status = 'RECHARGING';
-              uav.rechargeTicksLeft = energyConfig.rechargeTicks;
-            }
+            tryEnterDockRecharge(uav, dockPadOccupied);
             continue;
           }
-          const rp = computeReturnPath(grid, uav, algorithm, energyConfig, windConfig, dockLoad);
+          const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockLoad);
           if (rp.length > 1) {
             uav.plannedPath = rp.slice(1);
           } else {
             uav.status = 'COMPLETED';
+            if (!grid.isDockZone(uav.x, uav.y)) {
+              reservedNextCell.add(grid.getIndex(uav.x, uav.y));
+            }
             continue;
           }
         }
 
         const nextPt = uav.plannedPath[0];
+        if (!grid.isTraversable(nextPt.x, nextPt.y)) {
+          uav.plannedPath = [];
+          if (!grid.isDockZone(uav.x, uav.y)) {
+            reservedNextCell.add(grid.getIndex(uav.x, uav.y));
+          }
+          continue;
+        }
         const nextIdx = grid.getIndex(nextPt.x, nextPt.y);
 
         if (!grid.isDockZone(nextPt.x, nextPt.y) && reservedNextCell.has(nextIdx)) {
           conflictsResolved++;
+          if (!grid.isDockZone(uav.x, uav.y)) {
+            reservedNextCell.add(grid.getIndex(uav.x, uav.y));
+          }
           continue;
         }
 
         uav.plannedPath.shift();
         if (!grid.isDockZone(nextPt.x, nextPt.y)) reservedNextCell.add(nextIdx);
 
-        const stepInfo = advanceUAV(grid, uav, nextPt, energyConfig, windConfig);
+        const stepInfo = advanceUAV(grid, uav, nextPt, energyConfig, activeWind);
         dfsVisited[nextIdx] = 1;
-        if (stepInfo.sprayed) {
-          coveredCropCells++;
-          newlyTreatedIndices.push(nextIdx);
-          if (grid.getPriorityByIndex(nextIdx) > 1) {
-            hotspotLatencySum += tick;
-            hotspotSprayedCount++;
-          }
-        } else if (stepInfo.revisited) {
-          revisitedSteps++;
-        }
+        if (stepInfo.sprayed) newlyTreatedIndices.push(nextIdx);
+        recordSprayOutcome(nextIdx, uav.heading, stepInfo);
 
         if (uav.plannedPath.length === 0 || grid.getCell(uav.x, uav.y) === CellType.DOCKING_HUB) {
           uav.plannedPath = [];
-          if (dockPadOccupied[uav.targetDock] >= energyConfig.dockPadCapacity) {
-            uav.hoverWaitTicks++;
-            uav.energyConsumed += energyConfig.hoverEnergy;
-            uav.battery = Math.max(0, uav.battery - energyConfig.hoverEnergy);
-          } else {
-            dockPadOccupied[uav.targetDock]++;
-            uav.status = 'RECHARGING';
-            uav.rechargeTicksLeft = energyConfig.rechargeTicks;
-          }
+          tryEnterDockRecharge(uav, dockPadOccupied);
         }
         continue;
       }
 
       // COVERING state
-      const minReturnEnergy = dockOracle.getMinReturnEnergy(uav.x, uav.y, uav.heading);
-      if (uav.tank <= 0 || uav.battery <= minReturnEnergy + safetyMargin) {
+      const tankRatio = uav.tank / Math.max(1, energyConfig.tankCapacity);
+      const minReturnEnergy = dockOracle.getMinReturnEnergy(uav.x, uav.y, uav.heading, tankRatio);
+      if (uav.tank <= 0.05 || uav.battery <= minReturnEnergy + safetyMargin) {
         if (grid.getCell(uav.x, uav.y) === CellType.DOCKING_HUB) {
-          uav.targetDock = uav.id;
-          uav.status = 'RECHARGING';
-          uav.rechargeTicksLeft = energyConfig.rechargeTicks;
+          tryEnterDockRecharge(uav, dockPadOccupied);
           continue;
         }
-        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, windConfig, dockLoad);
+        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockLoad);
         if (rp.length > 1) {
           uav.status = 'RETURNING';
           dockLoad[uav.targetDock]++;
@@ -375,30 +539,28 @@ export function runCoverageMission(
           if (!grid.isDockZone(firstStep.x, firstStep.y) && reservedNextCell.has(firstIdx)) {
             uav.plannedPath.unshift(firstStep);
             conflictsResolved++;
+            if (!grid.isDockZone(uav.x, uav.y)) {
+              reservedNextCell.add(grid.getIndex(uav.x, uav.y));
+            }
             continue;
           }
           if (!grid.isDockZone(firstStep.x, firstStep.y)) reservedNextCell.add(firstIdx);
-          const stepInfo = advanceUAV(grid, uav, firstStep, energyConfig, windConfig);
+          const stepInfo = advanceUAV(grid, uav, firstStep, energyConfig, activeWind);
           dfsVisited[firstIdx] = 1;
-          if (stepInfo.sprayed) {
-            coveredCropCells++;
-            newlyTreatedIndices.push(firstIdx);
-            if (grid.getPriorityByIndex(firstIdx) > 1) {
-              hotspotLatencySum += tick;
-              hotspotSprayedCount++;
-            }
-          } else if (stepInfo.revisited) {
-            revisitedSteps++;
-          }
+          if (stepInfo.sprayed) newlyTreatedIndices.push(firstIdx);
+          recordSprayOutcome(firstIdx, uav.heading, stepInfo);
+
           if (grid.getCell(uav.x, uav.y) === CellType.DOCKING_HUB) {
             uav.plannedPath = [];
-            uav.status = 'RECHARGING';
-            uav.rechargeTicksLeft = energyConfig.rechargeTicks;
+            tryEnterDockRecharge(uav, dockPadOccupied);
           }
           continue;
         }
       }
 
+      const prevCursor = uav.waypointCursor;
+      const prevDfsLen = uav.dfsStack.length;
+      const prevPlannedPath = [...uav.plannedPath];
       const nextStep = selectNextCoverageStep(
         grid,
         uav,
@@ -406,33 +568,69 @@ export function runCoverageMission(
         sectorOwner,
         dfsVisited,
         energyConfig,
-        windConfig
+        activeWind
       );
 
       if (!nextStep) {
         uav.status = 'COMPLETED';
+        if (!grid.isDockZone(uav.x, uav.y)) {
+          reservedNextCell.add(grid.getIndex(uav.x, uav.y));
+        }
         continue;
       }
 
       const nextIdx = grid.getIndex(nextStep.x, nextStep.y);
       const nextHeading = headingBetween(uav.x, uav.y, nextStep.x, nextStep.y, uav.heading);
-      const stepEnergy =
-        energyConfig.moveEnergy * windMoveMultiplier(nextHeading, windConfig) +
-        countTurns90(uav.heading, nextHeading) * energyConfig.turnEnergy +
-        (grid.getCellByIndex(nextIdx) === CellType.UNCOV_CROP
-          ? energyConfig.sprayEnergy * grid.getDemandByIndex(nextIdx)
-          : 0);
-      const postStepReturn = dockOracle.getMinReturnEnergy(nextStep.x, nextStep.y, nextHeading);
+      const turns = countTurns90(uav.heading, nextHeading);
+      const sprayDemand =
+        grid.getCellByIndex(nextIdx) === CellType.UNCOV_CROP
+          ? Math.max(0.5, grid.getDosageByIndex(nextIdx))
+          : 0;
+      const stepEval = computeStepEnergyBreakdown(
+        grid.getElevation(uav.x, uav.y),
+        grid.getElevationByIndex(nextIdx),
+        turns,
+        nextHeading,
+        tankRatio,
+        sprayDemand,
+        energyConfig,
+        activeWind
+      );
+      const postStepTankRatio = Math.max(0, (uav.tank - sprayDemand) / Math.max(1, energyConfig.tankCapacity));
+      const postStepReturn = dockOracle.getMinReturnEnergy(
+        nextStep.x,
+        nextStep.y,
+        nextHeading,
+        postStepTankRatio
+      );
 
       if (
         grid.getCell(uav.x, uav.y) !== CellType.DOCKING_HUB &&
-        uav.battery - stepEnergy < postStepReturn + energyConfig.turnEnergy
+        uav.battery - stepEval.total < postStepReturn + energyConfig.turnEnergy
       ) {
-        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, windConfig, dockLoad);
+        const lastQueued =
+          uav.waypointCursor > 0 ? uav.waypointQueue[uav.waypointCursor - 1] : undefined;
+        const prevTail = prevPlannedPath[prevPlannedPath.length - 1];
+        if (uav.waypointCursor > prevCursor) {
+          uav.waypointCursor = prevCursor;
+        } else if (
+          prevTail &&
+          lastQueued &&
+          lastQueued.x === prevTail.x &&
+          lastQueued.y === prevTail.y
+        ) {
+          uav.waypointCursor = Math.max(0, uav.waypointCursor - 1);
+        }
+        uav.dfsStack.length = prevDfsLen;
+
+        const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockLoad);
         if (rp.length > 1) {
           uav.status = 'RETURNING';
           dockLoad[uav.targetDock]++;
           uav.plannedPath = rp.slice(1);
+          if (!grid.isDockZone(uav.x, uav.y)) {
+            reservedNextCell.add(grid.getIndex(uav.x, uav.y));
+          }
           continue;
         }
       }
@@ -440,29 +638,37 @@ export function runCoverageMission(
       if (!grid.isDockZone(nextStep.x, nextStep.y) && reservedNextCell.has(nextIdx)) {
         conflictsResolved++;
         uav.plannedPath.unshift(nextStep);
+        if (!grid.isDockZone(uav.x, uav.y)) {
+          reservedNextCell.add(grid.getIndex(uav.x, uav.y));
+        }
         continue;
       }
 
       if (!grid.isDockZone(nextStep.x, nextStep.y)) reservedNextCell.add(nextIdx);
 
-      const stepInfo = advanceUAV(grid, uav, nextStep, energyConfig, windConfig);
+      const stepInfo = advanceUAV(grid, uav, nextStep, energyConfig, activeWind);
       dfsVisited[nextIdx] = 1;
-
-      if (stepInfo.sprayed) {
-        coveredCropCells++;
-        newlyTreatedIndices.push(nextIdx);
-        if (grid.getPriorityByIndex(nextIdx) > 1) {
-          hotspotLatencySum += tick;
-          hotspotSprayedCount++;
-        }
-      } else if (stepInfo.revisited) {
-        revisitedSteps++;
-      }
+      if (stepInfo.sprayed) newlyTreatedIndices.push(nextIdx);
+      recordSprayOutcome(nextIdx, uav.heading, stepInfo);
     }
 
     if (recordFrames) {
       frames.push(
-        createFrame(tick, uavs, newlyTreatedIndices, coveredCropCells, totalCropCells, energyConfig)
+        createFrame(
+          tick,
+          uavs,
+          newlyTreatedIndices,
+          coveredCropCells,
+          totalCropCells,
+          hotspotsCovered,
+          hotspotsTotal,
+          sprayDispensedUnits,
+          driftLossUnits,
+          energyBreakdown,
+          activeWind,
+          energyConfig,
+          grid
+        )
       );
     }
 
@@ -479,7 +685,7 @@ export function runCoverageMission(
 
   if (recordFrames && frames.length > 0) {
     const last = frames[frames.length - 1];
-    last.uavs = uavs.map((u) => snapshotUAV(u, energyConfig));
+    last.uavs = uavs.map((u) => snapshotUAV(u, energyConfig, grid));
   }
 
   const totalEnergy = uavs.reduce((sum, u) => sum + u.energyConsumed, 0);
@@ -488,6 +694,10 @@ export function runCoverageMission(
   const sortiesCount = uavs.reduce((sum, u) => sum + u.sorties, 0);
   const hoverWaitTicks = uavs.reduce((sum, u) => sum + u.hoverWaitTicks, 0);
   const computeTimeMs = performance.now() - startTime;
+  const sprayEfficiencyPercent =
+    sprayDispensedUnits > 0
+      ? Math.max(0, ((sprayDispensedUnits - driftLossUnits) / sprayDispensedUnits) * 100)
+      : 100;
 
   return {
     metrics: {
@@ -496,7 +706,13 @@ export function runCoverageMission(
       totalCropCells,
       coveredCropCells,
       coveragePercent: totalCropCells > 0 ? (coveredCropCells / totalCropCells) * 100 : 100,
+      hotspotsTotal,
+      hotspotsCovered,
       totalEnergy,
+      energyBreakdown: { ...energyBreakdown },
+      sprayDispensedUnits,
+      driftLossUnits,
+      sprayEfficiencyPercent,
       totalSteps,
       totalTurns90,
       revisitedSteps,
@@ -520,19 +736,14 @@ export function compareAlgorithmsOnField(
   grid: FieldGrid,
   energyConfig: EnergyConfig = DEFAULT_ENERGY_CONFIG,
   windConfig: WindConfig = DEFAULT_WIND_CONFIG,
-  selectedAlgorithms: PlannerAlgorithm[] = [
-    'GREEDY_BASELINE',
-    'DIJKSTRA_SWEEP',
-    'ASTAR_BACKTRACK',
-    'DP_HELD_KARP',
-    'PROPOSED_FLOW_STC_V3',
-  ],
-  fleetSize: FleetSize = 4
+  selectedAlgorithms: PlannerAlgorithm[] = [...ALL_ALGORITHMS],
+  fleetSize: FleetSize = 4,
+  dockAssignments?: number[]
 ): BenchmarkComparisonRow[] {
-  // Always ensure baseline reference for savings % calculation
   const baselineMetrics = runCoverageMission(grid, {
     algorithm: 'GREEDY_BASELINE',
     fleetSize,
+    dockAssignments,
     energyConfig,
     windConfig,
     recordFrames: false,
@@ -545,6 +756,7 @@ export function compareAlgorithmsOnField(
         : runCoverageMission(grid, {
             algorithm,
             fleetSize,
+            dockAssignments,
             energyConfig,
             windConfig,
             recordFrames: false,
@@ -577,10 +789,11 @@ function computeReturnPath(
   windConfig: WindConfig,
   dockLoad: readonly number[]
 ): Coordinates[] {
-  if (algorithm === 'GREEDY_BASELINE' || algorithm === 'DIJKSTRA_SWEEP') {
+  if (algorithm === 'GREEDY_BASELINE') {
     const hubs = grid.getDockHubs();
-    const home = hubs[uav.id]?.centerCoordinates ?? hubs[0].centerCoordinates;
-    uav.targetDock = uav.id;
+    const homeIdx = uav.homeDockIndex;
+    const home = hubs[homeIdx]?.centerCoordinates ?? hubs[0].centerCoordinates;
+    uav.targetDock = homeIdx;
     return findShortestPathBFS(grid, { x: uav.x, y: uav.y }, home) ?? [];
   }
 
@@ -589,13 +802,15 @@ function computeReturnPath(
       ? dockLoad.map((load) => load * energyConfig.rechargeTicks * energyConfig.hoverEnergy * 2.5)
       : undefined;
 
+  const tankRatio = uav.tank / Math.max(1, energyConfig.tankCapacity);
   const best = findBestDockPathAStar(
     grid,
     { x: uav.x, y: uav.y },
     uav.heading,
     energyConfig,
     windConfig,
-    queuePenalty
+    queuePenalty,
+    tankRatio
   );
   if (best) {
     uav.targetDock = best.dockIndex;
@@ -615,15 +830,22 @@ function selectNextCoverageStep(
 ): Coordinates | null {
   while (uav.plannedPath.length > 0) {
     const next = uav.plannedPath.shift()!;
-    if (grid.isTraversable(next.x, next.y)) {
+    const manh = Math.abs(next.x - uav.x) + Math.abs(next.y - uav.y);
+    if (manh === 1 && grid.isTraversable(next.x, next.y)) {
       return next;
     }
+    // Path broken by dynamic NFZ: clear remainder and re-acquire target cleanly
+    uav.plannedPath = [];
+    break;
   }
+
+  const tankRatio = uav.tank / Math.max(1, energyConfig.tankCapacity);
 
   if (
     algorithm === 'PROPOSED_FLOW_STC_V3' ||
-    algorithm === 'DIJKSTRA_SWEEP' ||
-    algorithm === 'DP_HELD_KARP'
+    algorithm === 'BOUSTROPHEDON_SWEEP' ||
+    algorithm === 'DP_HELD_KARP' ||
+    algorithm === 'SA_2OPT_VRA'
   ) {
     while (uav.waypointCursor < uav.waypointQueue.length) {
       const target = uav.waypointQueue[uav.waypointCursor];
@@ -633,17 +855,15 @@ function selectNextCoverageStep(
           uav.waypointCursor++;
           return target;
         }
-        const transit =
-          algorithm === 'DIJKSTRA_SWEEP'
-            ? findShortestPathBFS(grid, { x: uav.x, y: uav.y }, target)
-            : findWindTurnPathAStar(
-                grid,
-                { x: uav.x, y: uav.y },
-                uav.heading,
-                target,
-                energyConfig,
-                windConfig
-              )?.path ?? null;
+        const transit = findWindTurnPathAStar(
+          grid,
+          { x: uav.x, y: uav.y },
+          uav.heading,
+          target,
+          energyConfig,
+          windConfig,
+          tankRatio
+        )?.path ?? null;
 
         if (transit && transit.length > 1) {
           uav.waypointCursor++;
@@ -656,17 +876,15 @@ function selectNextCoverageStep(
 
     const stolen = findClosestUncoveredCellBFS(grid, { x: uav.x, y: uav.y });
     if (!stolen) return null;
-    const transit =
-      algorithm === 'DIJKSTRA_SWEEP'
-        ? findShortestPathBFS(grid, { x: uav.x, y: uav.y }, stolen)
-        : findWindTurnPathAStar(
-            grid,
-            { x: uav.x, y: uav.y },
-            uav.heading,
-            stolen,
-            energyConfig,
-            windConfig
-          )?.path ?? null;
+    const transit = findWindTurnPathAStar(
+      grid,
+      { x: uav.x, y: uav.y },
+      uav.heading,
+      stolen,
+      energyConfig,
+      windConfig,
+      tankRatio
+    )?.path ?? null;
     if (transit && transit.length > 1) {
       uav.plannedPath = transit.slice(2);
       return transit[1];
@@ -675,57 +893,53 @@ function selectNextCoverageStep(
   }
 
   if (algorithm === 'ASTAR_BACKTRACK') {
-    const tryOrder: Heading[] = [
-      uav.heading,
-      ((uav.heading + 1) & 3) as Heading,
-      ((uav.heading + 3) & 3) as Heading,
-      ((uav.heading + 2) & 3) as Heading,
-    ];
+    // Wall-hugging, degree-aware DFS + Wind/Slope A* frontier escape:
+    // Score uncovered neighbors in sector by: fewer uncovered neighbors (wall-hugging/Warnsdorff),
+    // straight-ahead heading continuity, and wind/slope step cost.
+    const candidates: { pt: Coordinates; score: number }[] = [];
+    const curElev = grid.getElevation(uav.x, uav.y);
 
-    for (const h of tryOrder) {
-      const [dx, dy] = HEADING_DELTAS[h];
+    for (let nh = 0; nh < 4; nh++) {
+      const [dx, dy] = HEADING_DELTAS[nh];
       const nx = uav.x + dx;
       const ny = uav.y + dy;
       if (!grid.isTraversable(nx, ny)) continue;
       const idx = grid.getIndex(nx, ny);
       if (grid.getCellByIndex(idx) === CellType.UNCOV_CROP && sectorOwner[idx] === uav.id) {
-        uav.dfsStack.push(idx);
-        return { x: nx, y: ny };
-      }
-    }
-
-    while (uav.dfsStack.length > 0) {
-      const topIdx = uav.dfsStack[uav.dfsStack.length - 1];
-      const topPt = grid.getCoordinates(topIdx);
-      let hasUnvisited = false;
-      for (const [dx, dy] of HEADING_DELTAS) {
-        const nx = topPt.x + dx;
-        const ny = topPt.y + dy;
-        if (grid.isTraversable(nx, ny)) {
-          const nIdx = grid.getIndex(nx, ny);
-          if (grid.getCellByIndex(nIdx) === CellType.UNCOV_CROP && sectorOwner[nIdx] === uav.id) {
-            hasUnvisited = true;
-            break;
+        // Count remaining uncovered neighbors around (nx, ny)
+        let deg = 0;
+        for (const [adx, ady] of HEADING_DELTAS) {
+          const ax = nx + adx;
+          const ay = ny + ady;
+          if (grid.isTraversable(ax, ay)) {
+            const aIdx = grid.getIndex(ax, ay);
+            if (grid.getCellByIndex(aIdx) === CellType.UNCOV_CROP && sectorOwner[aIdx] === uav.id) {
+              deg++;
+            }
           }
         }
+        const turns = countTurns90(uav.heading, nh as Heading);
+        const dz = Math.max(0, grid.getElevationByIndex(idx) - curElev);
+        // Strongly preserve straight corridor flow (turns * 2.4) while using Warnsdorff degree
+        // to hug walls/alcoves before open spaces
+        const score =
+          turns * 2.4 +
+          deg * 0.7 +
+          windMoveMultiplier(nh as Heading, windConfig) * 0.35 +
+          dz * 0.3;
+        candidates.push({ pt: { x: nx, y: ny }, score });
       }
-      if (hasUnvisited && (topPt.x !== uav.x || topPt.y !== uav.y)) {
-        const bp = findWindTurnPathAStar(
-          grid,
-          { x: uav.x, y: uav.y },
-          uav.heading,
-          topPt,
-          energyConfig,
-          windConfig
-        );
-        if (bp && bp.path.length > 1) {
-          uav.plannedPath = bp.path.slice(2);
-          return bp.path[1];
-        }
-      }
-      uav.dfsStack.pop();
     }
 
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => a.score - b.score);
+      const chosen = candidates[0].pt;
+      uav.dfsStack.push(grid.getIndex(chosen.x, chosen.y));
+      return chosen;
+    }
+
+    // Prefer closest uncovered cell in sector via BFS + Wind/Slope A* transit
+    // (avoids walking back across long already-sprayed DFS trails in mazes)
     const target =
       findClosestUncoveredCellBFS(grid, { x: uav.x, y: uav.y }, sectorOwner, uav.id) ??
       findClosestUncoveredCellBFS(grid, { x: uav.x, y: uav.y });
@@ -737,7 +951,8 @@ function selectNextCoverageStep(
       uav.heading,
       target,
       energyConfig,
-      windConfig
+      windConfig,
+      tankRatio
     );
     if (transit && transit.path.length > 1) {
       uav.dfsStack.push(grid.getIndex(target.x, target.y));
@@ -814,6 +1029,50 @@ function findClosestUncoveredCellBFS(
   return null;
 }
 
+function findNearestHotspotBFS(
+  grid: FieldGrid,
+  start: Coordinates
+): Coordinates | null {
+  const W = grid.width;
+  const H = grid.height;
+  const visited = new Uint8Array(TOTAL_CELLS);
+  const queue = new Int16Array(TOTAL_CELLS * 2);
+  let head = 0;
+  let tail = 0;
+
+  visited[grid.getIndex(start.x, start.y)] = 1;
+  queue[tail++] = start.x;
+  queue[tail++] = start.y;
+
+  while (head < tail) {
+    const cx = queue[head++];
+    const cy = queue[head++];
+    const cIdx = cy * W + cx;
+
+    if (
+      grid.getCellByIndex(cIdx) === CellType.UNCOV_CROP &&
+      grid.getPriorityByIndex(cIdx) > 1
+    ) {
+      return { x: cx, y: cy };
+    }
+
+    for (const [dx, dy] of HEADING_DELTAS) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+        const nIdx = ny * W + nx;
+        if (visited[nIdx] === 0 && grid.isTraversable(nx, ny)) {
+          visited[nIdx] = 1;
+          queue[tail++] = nx;
+          queue[tail++] = ny;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 function headingBetween(
   fx: number,
   fy: number,
@@ -836,7 +1095,12 @@ function advanceUAV(
   next: Coordinates,
   energyConfig: EnergyConfig,
   windConfig: WindConfig
-): { sprayed: boolean; revisited: boolean } {
+): {
+  sprayed: boolean;
+  revisited: boolean;
+  demand: number;
+  breakdown: ReturnType<typeof computeStepEnergyBreakdown>;
+} {
   const nextHeading = headingBetween(uav.x, uav.y, next.x, next.y, uav.heading);
   const turns = countTurns90(uav.heading, nextHeading);
 
@@ -844,20 +1108,27 @@ function advanceUAV(
   const cell = grid.getCellByIndex(idx);
   const sprayed = cell === CellType.UNCOV_CROP;
   const revisited = cell === CellType.TREATED_CROP;
-  const demand = sprayed ? grid.getDemandByIndex(idx) : 0;
+  const demand = sprayed ? Math.max(0.5, grid.getDosageByIndex(idx)) : 0;
 
-  const stepEnergy =
-    energyConfig.moveEnergy * windMoveMultiplier(nextHeading, windConfig) +
-    turns * energyConfig.turnEnergy +
-    (sprayed ? energyConfig.sprayEnergy * demand : 0);
+  const tankRatio = uav.tank / Math.max(1, energyConfig.tankCapacity);
+  const breakdown = computeStepEnergyBreakdown(
+    grid.getElevation(uav.x, uav.y),
+    grid.getElevationByIndex(idx),
+    turns,
+    nextHeading,
+    tankRatio,
+    demand,
+    energyConfig,
+    windConfig
+  );
 
   uav.x = next.x;
   uav.y = next.y;
   uav.heading = nextHeading;
   uav.stepsTaken++;
   uav.turns90 += turns;
-  uav.energyConsumed += stepEnergy;
-  uav.battery = Math.max(0, uav.battery - stepEnergy);
+  uav.energyConsumed += breakdown.total;
+  uav.battery = Math.max(0, uav.battery - breakdown.total);
   uav.fullTrail.push({ x: next.x, y: next.y });
 
   if (sprayed) {
@@ -866,10 +1137,14 @@ function advanceUAV(
     uav.tank = Math.max(0, uav.tank - demand);
   }
 
-  return { sprayed, revisited };
+  return { sprayed, revisited, demand, breakdown };
 }
 
-function snapshotUAV(uav: UAVRuntime, energyConfig: EnergyConfig): UAVSnapshot {
+function snapshotUAV(
+  uav: UAVRuntime,
+  energyConfig: EnergyConfig,
+  grid: FieldGrid
+): UAVSnapshot {
   return {
     id: uav.id,
     dockId: uav.dockId,
@@ -877,6 +1152,7 @@ function snapshotUAV(uav: UAVRuntime, energyConfig: EnergyConfig): UAVSnapshot {
     color: uav.color,
     position: { x: uav.x, y: uav.y },
     heading: uav.heading,
+    elevation: grid.getElevation(uav.x, uav.y),
     battery: uav.battery,
     maxBattery: energyConfig.batteryCapacity,
     tank: uav.tank,
@@ -898,29 +1174,33 @@ function createFrame(
   newlyTreatedIndices: number[],
   coveredCropCells: number,
   totalCropCells: number,
-  energyConfig: EnergyConfig
+  hotspotsCovered: number,
+  hotspotsTotal: number,
+  sprayDispensedUnits: number,
+  driftLossUnits: number,
+  energyBreakdown: EnergyBreakdown,
+  activeWind: WindConfig,
+  energyConfig: EnergyConfig,
+  grid: FieldGrid
 ): SimulationFrame {
-  let totalEnergy = 0;
-  let totalTurns90 = 0;
-  let hoverWaitTicks = 0;
-  const activeTrailIndices: number[] = [];
-
-  for (const u of uavs) {
-    totalEnergy += u.energyConsumed;
-    totalTurns90 += u.turns90;
-    hoverWaitTicks += u.hoverWaitTicks;
-    activeTrailIndices.push(u.y * 40 + u.x);
-  }
-
   return {
     tick,
-    uavs: uavs.map((u) => snapshotUAV(u, energyConfig)),
+    uavs: uavs.map((u) => snapshotUAV(u, energyConfig, grid)),
     newlyTreatedIndices,
-    activeTrailIndices,
+    activeTrailIndices: [],
     coveredCropCells,
     totalCropCells,
-    totalEnergy,
-    totalTurns90,
-    hoverWaitTicks,
+    hotspotsCovered,
+    hotspotsTotal,
+    sprayDispensedUnits,
+    driftLossUnits,
+    totalEnergy: uavs.reduce((s, u) => s + u.energyConsumed, 0),
+    totalTurns90: uavs.reduce((s, u) => s + u.turns90, 0),
+    hoverWaitTicks: uavs.reduce((s, u) => s + u.hoverWaitTicks, 0),
+    energyBreakdown: { ...energyBreakdown },
+    activeWind: {
+      windDirection: activeWind.windDirection,
+      windStrength: activeWind.windStrength,
+    },
   };
 }

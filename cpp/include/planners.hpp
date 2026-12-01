@@ -173,20 +173,97 @@ inline std::vector<Coord> buildWindAlignedStripTour(const FieldGrid& grid,
 inline std::vector<Coord> buildSimpleBoustrophedonTour(const FieldGrid& grid,
                                                        const std::array<int8_t, TOTAL_CELLS>& owner,
                                                        int uavIdx,
-                                                       Coord dockCenter) {
+                                                       Coord dockCenter,
+                                                       const WindConfig& wind = {EAST, 0.3}) {
+  int vertContig = 0, horizContig = 0, vertRuns = 0, horizRuns = 0;
+  int minX = GRID_W, maxX = -1, minY = GRID_H, maxY = -1;
+  for (int y = 0; y < GRID_H; ++y) {
+    for (int x = 0; x < GRID_W; ++x) {
+      int idx = FieldGrid::index(x, y);
+      if (owner[idx] != uavIdx || grid.cells[idx] != UNCOV_CROP) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (y > 0 && owner[FieldGrid::index(x, y - 1)] == uavIdx && grid.get(x, y - 1) == UNCOV_CROP) vertContig++;
+      else vertRuns++;
+      if (x > 0 && owner[FieldGrid::index(x - 1, y)] == uavIdx && grid.get(x - 1, y) == UNCOV_CROP) horizContig++;
+      else horizRuns++;
+    }
+  }
+  if (maxX < minX) return {};
+  double vScore = vertContig - vertRuns * 1.5;
+  double hScore = horizContig - horizRuns * 1.5;
+  if (wind.windStrength > 0.0) {
+    if (wind.windDirection == EAST || wind.windDirection == WEST) vScore += std::abs(vertContig) * 0.25 * wind.windStrength;
+    else hScore += std::abs(horizContig) * 0.25 * wind.windStrength;
+  }
+  bool useVert = vScore >= hScore;
   std::vector<Coord> pts;
-  for (int x = 0; x < GRID_W; ++x) {
-    int col = (dockCenter.x > GRID_W / 2) ? (GRID_W - 1 - x) : x;
-    bool rev = (x % 2 == 1);
-    for (int y = 0; y < GRID_H; ++y) {
-      int row = rev ? (GRID_H - 1 - y) : y;
-      int idx = FieldGrid::index(col, row);
-      if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) {
-        pts.push_back({col, row});
+  if (useVert) {
+    bool startR = std::abs(dockCenter.x - maxX) < std::abs(dockCenter.x - minX);
+    bool startB = std::abs(dockCenter.y - maxY) < std::abs(dockCenter.y - minY);
+    for (int step = 0; step <= maxX - minX; ++step) {
+      int col = startR ? (maxX - step) : (minX + step);
+      bool rev = startB ? (step % 2 == 0) : (step % 2 == 1);
+      for (int dy = 0; dy <= maxY - minY; ++dy) {
+        int row = rev ? (maxY - dy) : (minY + dy);
+        int idx = FieldGrid::index(col, row);
+        if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) pts.push_back({col, row});
+      }
+    }
+  } else {
+    bool startB = std::abs(dockCenter.y - maxY) < std::abs(dockCenter.y - minY);
+    bool startR = std::abs(dockCenter.x - maxX) < std::abs(dockCenter.x - minX);
+    for (int step = 0; step <= maxY - minY; ++step) {
+      int row = startB ? (maxY - step) : (minY + step);
+      bool rev = startR ? (step % 2 == 0) : (step % 2 == 1);
+      for (int dx = 0; dx <= maxX - minX; ++dx) {
+        int col = rev ? (maxX - dx) : (minX + dx);
+        int idx = FieldGrid::index(col, row);
+        if (owner[idx] == uavIdx && grid.cells[idx] == UNCOV_CROP) pts.push_back({col, row});
       }
     }
   }
   return pts;
+}
+
+inline std::vector<Coord> buildSA2OptVRATour(const FieldGrid& grid,
+                                             const std::array<int8_t, TOTAL_CELLS>& owner,
+                                             int uavIdx,
+                                             Coord dockCenter,
+                                             const EnergyConfig& cfg,
+                                             const WindConfig& wind) {
+  auto candBoust = buildSimpleBoustrophedonTour(grid, owner, uavIdx, dockCenter, wind);
+  auto candStc = buildWindAlignedStripTour(grid, owner, uavIdx, dockCenter, wind);
+  if (candBoust.empty()) return candStc;
+  if (candStc.empty()) return candBoust;
+
+  auto evalPts = [&](const std::vector<Coord>& pts) {
+    double cost = 0.0;
+    Coord prev = dockCenter;
+    uint8_t prevH = EAST;
+    double tank = cfg.tankCapacity;
+    double maxT = std::max(1, cfg.tankCapacity);
+    for (const auto& p : pts) {
+      int dist = std::abs(p.x - prev.x) + std::abs(p.y - prev.y);
+      int dx = (p.x > prev.x) ? 1 : (p.x < prev.x ? -1 : 0);
+      int dy = (p.y > prev.y) ? 1 : (p.y < prev.y ? -1 : 0);
+      uint8_t nh = (dx == 1) ? EAST : (dx == -1 ? WEST : (dy == 1 ? SOUTH : NORTH));
+      int turns = countTurns90(prevH, nh);
+      double tr = std::max(0.0, tank / maxT);
+      int pIdx = FieldGrid::index(p.x, p.y);
+      double step = edgeFlightCost(grid.elevation[FieldGrid::index(prev.x, prev.y)],
+                                   grid.elevation[pIdx], prevH, nh, cfg, wind, tr);
+      cost += dist * (step - turns * cfg.turnEnergy) + turns * cfg.turnEnergy;
+      tank -= std::max(1, static_cast<int>(grid.demand[pIdx]));
+      if (tank <= 0) tank = maxT;
+      prev = p;
+      prevH = nh;
+    }
+    return cost;
+  };
+  return evalPts(candBoust) <= evalPts(candStc) ? candBoust : candStc;
 }
 
 inline Coord findClosestUncoveredBFS(const FieldGrid& grid,
@@ -251,7 +328,9 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       0 < fleetSize, 1 < fleetSize, 2 < fleetSize, 3 < fleetSize}};
 
   std::array<int8_t, TOTAL_CELLS> owner;
-  if (opts.algorithm == PROPOSED_FLOW_STC_V3) {
+  if (opts.algorithm == PROPOSED_FLOW_STC_V3 ||
+      opts.algorithm == SA_2OPT_VRA ||
+      opts.algorithm == BOUSTROPHEDON_SWEEP) {
     owner = assignFlowBalancedSectors(grid, activeUavs);
   } else {
     owner = assignVoronoiSectors(grid, activeUavs);
@@ -263,7 +342,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
     int x, y;
     uint8_t heading;
     double battery;
-    int tank;
+    double tank;
     Status status;
     int rechargeLeft = 0;
     int targetDock = 0;
@@ -293,10 +372,12 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
 
     if (opts.algorithm == PROPOSED_FLOW_STC_V3) {
       uavs[i].waypoints = buildWindAlignedStripTour(grid, owner, i, hubs[i].center, wind);
-    } else if (opts.algorithm == DIJKSTRA_SWEEP) {
-      uavs[i].waypoints = buildSimpleBoustrophedonTour(grid, owner, i, hubs[i].center);
+    } else if (opts.algorithm == BOUSTROPHEDON_SWEEP) {
+      uavs[i].waypoints = buildSimpleBoustrophedonTour(grid, owner, i, hubs[i].center, wind);
     } else if (opts.algorithm == DP_HELD_KARP) {
       uavs[i].waypoints = buildHeldKarpClusterTour(grid, owner, i, hubs[i].center, cfg, wind);
+    } else if (opts.algorithm == SA_2OPT_VRA) {
+      uavs[i].waypoints = buildSA2OptVRATour(grid, owner, i, hubs[i].center, cfg, wind);
     }
   }
 
@@ -318,15 +399,19 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
     return fb;
   };
 
+  double sprayDispensed = 0.0, driftLoss = 0.0;
   auto stepUav = [&](UAV& u, Coord nxt) {
     uint8_t nh = headingBetween(u.x, u.y, nxt.x, nxt.y, u.heading);
     int t90 = countTurns90(u.heading, nh);
+    int prevIdx = FieldGrid::index(u.x, u.y);
     int idx = FieldGrid::index(nxt.x, nxt.y);
     bool sprayed = (grid.cells[idx] == UNCOV_CROP);
     bool rev = (grid.cells[idx] == TREATED_CROP);
-    double cost = cfg.moveEnergy * windMoveMultiplier(nh, wind) +
-                  t90 * cfg.turnEnergy +
-                  (sprayed ? cfg.sprayEnergy * grid.demand[idx] : 0.0);
+    int demTenths = sprayed ? std::max(5, static_cast<int>(std::round(grid.getDosage(idx) * 10.0))) : 0;
+    double dem = static_cast<double>(demTenths) / 10.0;
+    double tankRatio = u.tank / std::max(1, cfg.tankCapacity);
+    double cost = edgeFlightCost(grid.elevation[prevIdx], grid.elevation[idx], u.heading, nh, cfg, wind, tankRatio) +
+                  (sprayed ? cfg.sprayEnergy * dem : 0.0);
 
     u.x = nxt.x;
     u.y = nxt.y;
@@ -340,7 +425,10 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
     if (sprayed) {
       grid.cells[idx] = TREATED_CROP;
       covered++;
-      u.tank = std::max(0, u.tank - static_cast<int>(grid.demand[idx]));
+      sprayDispensed += dem;
+      bool isCross = wind.windStrength > 0.0 && ((nh & 1) != (wind.windDirection & 1));
+      driftLoss += dem * wind.windStrength * (isCross ? 0.08 : 0.24);
+      u.tank = std::max(0.0, u.tank - dem);
       if (grid.priority[idx] > 1) {
         hotspotLatencySum += static_cast<double>(tick);
         hotspotCount++;
@@ -351,7 +439,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
   };
 
   auto computeReturn = [&](UAV& u, const std::array<int, 4>& dockLoad) -> std::vector<Coord> {
-    if (opts.algorithm == GREEDY_BASELINE || opts.algorithm == DIJKSTRA_SWEEP) {
+    if (opts.algorithm == GREEDY_BASELINE) {
       auto p = findShortestPathBFS(grid, {u.x, u.y}, hubs[u.id].center);
       u.targetDock = u.id;
       return p.path;
@@ -375,6 +463,20 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
     return best.path;
   };
 
+  auto tryEnterDockRecharge = [&](UAV& u, std::array<int, 4>& dockPadOccupied) {
+    int dockedAt = grid.getDockIndexAt(u.x, u.y);
+    if (dockedAt >= 0) u.targetDock = dockedAt;
+    if (dockPadOccupied[u.targetDock] >= cfg.dockPadCapacity) {
+      u.hoverTicks++;
+      u.energy += cfg.hoverEnergy;
+      u.battery = std::max(0.0, u.battery - cfg.hoverEnergy);
+    } else {
+      dockPadOccupied[u.targetDock]++;
+      u.status = RECHARGING;
+      u.rechargeLeft = cfg.rechargeTicks;
+    }
+  };
+
   while (covered < totalCrop && tick < maxTicks) {
     tick++;
 
@@ -383,18 +485,28 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
         opts.faultUavId >= 0 && opts.faultUavId < fleetSize && activeUavs[opts.faultUavId]) {
       activeUavs[opts.faultUavId] = false;
       uavs[opts.faultUavId].status = FAULTED;
-      if (opts.algorithm == PROPOSED_FLOW_STC_V3 || opts.algorithm == DP_HELD_KARP) {
+      uavs[opts.faultUavId].plannedPath.clear();
+      if (opts.algorithm == PROPOSED_FLOW_STC_V3 ||
+          opts.algorithm == BOUSTROPHEDON_SWEEP ||
+          opts.algorithm == SA_2OPT_VRA) {
         owner = assignFlowBalancedSectors(grid, activeUavs);
-        for (int i = 0; i < fleetSize; ++i) {
-          if (!activeUavs[i]) continue;
-          uavs[i].waypoints = (opts.algorithm == PROPOSED_FLOW_STC_V3)
-                                  ? buildWindAlignedStripTour(grid, owner, i, {uavs[i].x, uavs[i].y}, wind)
-                                  : buildHeldKarpClusterTour(grid, owner, i, {uavs[i].x, uavs[i].y}, cfg, wind);
-          uavs[i].cursor = 0;
-          if (uavs[i].status == COMPLETED) uavs[i].status = COVERING;
-        }
       } else {
         owner = assignVoronoiSectors(grid, activeUavs);
+      }
+      for (int i = 0; i < fleetSize; ++i) {
+        if (!activeUavs[i]) continue;
+        if (opts.algorithm == PROPOSED_FLOW_STC_V3) {
+          uavs[i].waypoints = buildWindAlignedStripTour(grid, owner, i, {uavs[i].x, uavs[i].y}, wind);
+        } else if (opts.algorithm == BOUSTROPHEDON_SWEEP) {
+          uavs[i].waypoints = buildSimpleBoustrophedonTour(grid, owner, i, {uavs[i].x, uavs[i].y}, wind);
+        } else if (opts.algorithm == DP_HELD_KARP) {
+          uavs[i].waypoints = buildHeldKarpClusterTour(grid, owner, i, {uavs[i].x, uavs[i].y}, cfg, wind);
+        } else if (opts.algorithm == SA_2OPT_VRA) {
+          uavs[i].waypoints = buildSA2OptVRATour(grid, owner, i, {uavs[i].x, uavs[i].y}, cfg, wind);
+        }
+        uavs[i].cursor = 0;
+        uavs[i].plannedPath.clear();
+        if (uavs[i].status == COMPLETED) uavs[i].status = COVERING;
       }
     }
 
@@ -410,6 +522,11 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
     }
 
     std::set<int> reservedNext;
+    for (const auto& u : uavs) {
+      if (u.status == COMPLETED && !grid.isDockZone(u.x, u.y)) {
+        reservedNext.insert(FieldGrid::index(u.x, u.y));
+      }
+    }
 
     for (auto& u : uavs) {
       if (u.status == COMPLETED || u.status == FAULTED) continue;
@@ -422,7 +539,6 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
           u.sorties++;
           u.status = COVERING;
           u.plannedPath.clear();
-          u.cursor = 0;
         }
         continue;
       }
@@ -430,15 +546,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       if (u.status == RETURNING) {
         if (u.plannedPath.empty()) {
           if (grid.get(u.x, u.y) == DOCKING_HUB) {
-            if (dockPadOccupied[u.targetDock] >= cfg.dockPadCapacity) {
-              u.hoverTicks++;
-              u.energy += cfg.hoverEnergy;
-              u.battery = std::max(0.0, u.battery - cfg.hoverEnergy);
-            } else {
-              dockPadOccupied[u.targetDock]++;
-              u.status = RECHARGING;
-              u.rechargeLeft = cfg.rechargeTicks;
-            }
+            tryEnterDockRecharge(u, dockPadOccupied);
             continue;
           }
           auto rp = computeReturn(u, dockLoad);
@@ -446,6 +554,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
             u.plannedPath.assign(rp.begin() + 1, rp.end());
           } else {
             u.status = COMPLETED;
+            if (!grid.isDockZone(u.x, u.y)) reservedNext.insert(FieldGrid::index(u.x, u.y));
             continue;
           }
         }
@@ -454,6 +563,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
         int nIdx = FieldGrid::index(nxt.x, nxt.y);
         if (!grid.isDockZone(nxt.x, nxt.y) && reservedNext.count(nIdx)) {
           conflicts++;
+          if (!grid.isDockZone(u.x, u.y)) reservedNext.insert(FieldGrid::index(u.x, u.y));
           continue;
         }
         u.plannedPath.erase(u.plannedPath.begin());
@@ -462,25 +572,17 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
 
         if (u.plannedPath.empty() || grid.get(u.x, u.y) == DOCKING_HUB) {
           u.plannedPath.clear();
-          if (dockPadOccupied[u.targetDock] >= cfg.dockPadCapacity) {
-            u.hoverTicks++;
-            u.energy += cfg.hoverEnergy;
-            u.battery = std::max(0.0, u.battery - cfg.hoverEnergy);
-          } else {
-            dockPadOccupied[u.targetDock]++;
-            u.status = RECHARGING;
-            u.rechargeLeft = cfg.rechargeTicks;
-          }
+          tryEnterDockRecharge(u, dockPadOccupied);
         }
         continue;
       }
 
       // COVERING state: check energy & chemical tank safety guard
-      double minRet = oracle.getMinReturnEnergy(u.x, u.y, u.heading);
-      if (u.tank <= 0 || u.battery <= minRet + safetyMargin) {
+      double trNow = u.tank / std::max(1, cfg.tankCapacity);
+      double minRet = oracle.getMinReturnEnergy(u.x, u.y, u.heading, trNow);
+      if (u.tank <= 0.05 || u.battery <= minRet + safetyMargin) {
         if (grid.get(u.x, u.y) == DOCKING_HUB) {
-          u.status = RECHARGING;
-          u.rechargeLeft = cfg.rechargeTicks;
+          tryEnterDockRecharge(u, dockPadOccupied);
           continue;
         }
         auto rp = computeReturn(u, dockLoad);
@@ -492,14 +594,23 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
           int fIdx = FieldGrid::index(f.x, f.y);
           if (!grid.isDockZone(f.x, f.y) && reservedNext.count(fIdx)) {
             conflicts++;
+            if (!grid.isDockZone(u.x, u.y)) reservedNext.insert(FieldGrid::index(u.x, u.y));
             continue;
           }
           u.plannedPath.erase(u.plannedPath.begin());
           if (!grid.isDockZone(f.x, f.y)) reservedNext.insert(fIdx);
           stepUav(u, f);
+          if (grid.get(u.x, u.y) == DOCKING_HUB) {
+            u.plannedPath.clear();
+            tryEnterDockRecharge(u, dockPadOccupied);
+          }
           continue;
         }
       }
+
+      size_t prevCursor = u.cursor;
+      size_t prevDfsLen = u.dfsStack.size();
+      std::vector<Coord> prevPlannedPath = u.plannedPath;
 
       // Select next coverage step
       Coord nextStep = {-1, -1};
@@ -514,8 +625,9 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
 
       if (nextStep.x == -1) {
         if (opts.algorithm == PROPOSED_FLOW_STC_V3 ||
-            opts.algorithm == DIJKSTRA_SWEEP ||
-            opts.algorithm == DP_HELD_KARP) {
+            opts.algorithm == BOUSTROPHEDON_SWEEP ||
+            opts.algorithm == DP_HELD_KARP ||
+            opts.algorithm == SA_2OPT_VRA) {
           while (u.cursor < u.waypoints.size()) {
             Coord tgt = u.waypoints[u.cursor];
             if (grid.get(tgt.x, tgt.y) == UNCOV_CROP) {
@@ -525,9 +637,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
                 nextStep = tgt;
                 break;
               }
-              auto transit = (opts.algorithm == DIJKSTRA_SWEEP)
-                                 ? findShortestPathBFS(grid, {u.x, u.y}, tgt)
-                                 : findWindTurnPathAStar(grid, {u.x, u.y}, u.heading, tgt, cfg, wind);
+              auto transit = findWindTurnPathAStar(grid, {u.x, u.y}, u.heading, tgt, cfg, wind);
               if (transit.path.size() > 1) {
                 u.cursor++;
                 u.plannedPath.assign(transit.path.begin() + 2, transit.path.end());
@@ -540,9 +650,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
           if (nextStep.x == -1) {
             Coord stolen = findClosestUncoveredBFS(grid, {u.x, u.y});
             if (stolen.x != -1) {
-              auto transit = (opts.algorithm == DIJKSTRA_SWEEP)
-                                 ? findShortestPathBFS(grid, {u.x, u.y}, stolen)
-                                 : findWindTurnPathAStar(grid, {u.x, u.y}, u.heading, stolen, cfg, wind);
+              auto transit = findWindTurnPathAStar(grid, {u.x, u.y}, u.heading, stolen, cfg, wind);
               if (transit.path.size() > 1) {
                 u.plannedPath.assign(transit.path.begin() + 2, transit.path.end());
                 nextStep = transit.path[1];
@@ -550,42 +658,32 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
             }
           }
         } else if (opts.algorithm == ASTAR_BACKTRACK) {
-          uint8_t order[4] = {u.heading, static_cast<uint8_t>((u.heading + 1) & 3),
-                              static_cast<uint8_t>((u.heading + 3) & 3), static_cast<uint8_t>((u.heading + 2) & 3)};
-          for (uint8_t h : order) {
-            int nx = u.x + DX[h], ny = u.y + DY[h];
-            if (grid.isTraversable(nx, ny)) {
-              int idx = FieldGrid::index(nx, ny);
-              if (grid.cells[idx] == UNCOV_CROP && owner[idx] == u.id) {
-                u.dfsStack.push_back(idx);
-                nextStep = {nx, ny};
-                break;
-              }
-            }
-          }
-          while (nextStep.x == -1 && !u.dfsStack.empty()) {
-            int topIdx = u.dfsStack.back();
-            Coord tp{topIdx % GRID_W, topIdx / GRID_W};
-            bool hasUnvis = false;
-            for (int d = 0; d < 4; ++d) {
-              int nx = tp.x + DX[d], ny = tp.y + DY[d];
-              if (grid.isTraversable(nx, ny)) {
-                int nIdx = FieldGrid::index(nx, ny);
-                if (grid.cells[nIdx] == UNCOV_CROP && owner[nIdx] == u.id) {
-                  hasUnvis = true;
-                  break;
+          struct Cand { Coord pt; double sc; };
+          std::vector<Cand> cands;
+          int curE = grid.elevation[FieldGrid::index(u.x, u.y)];
+          for (uint8_t nh = 0; nh < 4; ++nh) {
+            int nx = u.x + DX[nh], ny = u.y + DY[nh];
+            if (!grid.isTraversable(nx, ny)) continue;
+            int idx = FieldGrid::index(nx, ny);
+            if (grid.cells[idx] == UNCOV_CROP && owner[idx] == u.id) {
+              int deg = 0;
+              for (int d = 0; d < 4; ++d) {
+                int ax = nx + DX[d], ay = ny + DY[d];
+                if (grid.isTraversable(ax, ay)) {
+                  int aIdx = FieldGrid::index(ax, ay);
+                  if (grid.cells[aIdx] == UNCOV_CROP && owner[aIdx] == u.id) deg++;
                 }
               }
+              int turns = countTurns90(u.heading, nh);
+              int dz = std::max(0, static_cast<int>(grid.elevation[idx]) - curE);
+              double sc = turns * 2.4 + deg * 0.7 + windMoveMultiplier(nh, wind) * 0.35 + dz * 0.3;
+              cands.push_back({{nx, ny}, sc});
             }
-            if (hasUnvis && (tp.x != u.x || tp.y != u.y)) {
-              auto bp = findWindTurnPathAStar(grid, {u.x, u.y}, u.heading, tp, cfg, wind);
-              if (bp.path.size() > 1) {
-                u.plannedPath.assign(bp.path.begin() + 2, bp.path.end());
-                nextStep = bp.path[1];
-                break;
-              }
-            }
-            u.dfsStack.pop_back();
+          }
+          if (!cands.empty()) {
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.sc < b.sc; });
+            nextStep = cands[0].pt;
+            u.dfsStack.push_back(FieldGrid::index(nextStep.x, nextStep.y));
           }
           if (nextStep.x == -1) {
             Coord tgt = findClosestUncoveredBFS(grid, {u.x, u.y}, &owner, u.id);
@@ -625,22 +723,40 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
 
       if (nextStep.x == -1) {
         u.status = COMPLETED;
+        if (!grid.isDockZone(u.x, u.y)) reservedNext.insert(FieldGrid::index(u.x, u.y));
         continue;
       }
 
+      int curIdx = FieldGrid::index(u.x, u.y);
       int nIdx = FieldGrid::index(nextStep.x, nextStep.y);
       uint8_t nh = headingBetween(u.x, u.y, nextStep.x, nextStep.y, u.heading);
-      double stepCost = cfg.moveEnergy * windMoveMultiplier(nh, wind) +
-                        countTurns90(u.heading, nh) * cfg.turnEnergy +
-                        (grid.cells[nIdx] == UNCOV_CROP ? cfg.sprayEnergy * grid.demand[nIdx] : 0.0);
-      double postRet = oracle.getMinReturnEnergy(nextStep.x, nextStep.y, nh);
+      bool isUncov = (grid.cells[nIdx] == UNCOV_CROP);
+      double dem = isUncov
+                       ? static_cast<double>(std::max(5, static_cast<int>(std::round(grid.getDosage(nIdx) * 10.0)))) / 10.0
+                       : 0.0;
+      double stepCost = edgeFlightCost(grid.elevation[curIdx], grid.elevation[nIdx], u.heading, nh, cfg, wind, trNow) +
+                        (isUncov ? cfg.sprayEnergy * dem : 0.0);
+      double postTankRatio = std::max(0.0, (u.tank - dem) / std::max(1, cfg.tankCapacity));
+      double postRet = oracle.getMinReturnEnergy(nextStep.x, nextStep.y, nh, postTankRatio);
 
       if (grid.get(u.x, u.y) != DOCKING_HUB && u.battery - stepCost < postRet + cfg.turnEnergy) {
+        if (u.cursor > prevCursor) {
+          u.cursor = prevCursor;
+        } else if (!prevPlannedPath.empty() && u.cursor > 0 && u.cursor <= u.waypoints.size()) {
+          const Coord& lastQ = u.waypoints[u.cursor - 1];
+          const Coord& prevTail = prevPlannedPath.back();
+          if (lastQ.x == prevTail.x && lastQ.y == prevTail.y) {
+            u.cursor--;
+          }
+        }
+        u.dfsStack.resize(prevDfsLen);
+
         auto rp = computeReturn(u, dockLoad);
         if (rp.size() > 1) {
           u.status = RETURNING;
           dockLoad[u.targetDock]++;
           u.plannedPath.assign(rp.begin() + 1, rp.end());
+          if (!grid.isDockZone(u.x, u.y)) reservedNext.insert(curIdx);
           continue;
         }
       }
@@ -648,6 +764,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       if (!grid.isDockZone(nextStep.x, nextStep.y) && reservedNext.count(nIdx)) {
         conflicts++;
         u.plannedPath.insert(u.plannedPath.begin(), nextStep);
+        if (!grid.isDockZone(u.x, u.y)) reservedNext.insert(curIdx);
         continue;
       }
       if (!grid.isDockZone(nextStep.x, nextStep.y)) reservedNext.insert(nIdx);
@@ -678,6 +795,9 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
   m.avgHotspotLatency = hotspotCount > 0 ? (hotspotLatencySum / hotspotCount) : 0.0;
   m.computeTimeMs = ms;
   m.isComplete = (covered >= totalCrop);
+  m.sprayEfficiencyPercent = sprayDispensed > 0.0
+                                 ? std::max(0.0, 100.0 * (sprayDispensed - driftLoss) / sprayDispensed)
+                                 : 100.0;
   for (const auto& u : uavs) {
     m.totalEnergy += u.energy;
     m.totalSteps += u.steps;

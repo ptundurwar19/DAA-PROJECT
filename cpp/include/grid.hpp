@@ -9,11 +9,18 @@ namespace uav {
 class FieldGrid {
  public:
   std::array<uint8_t, TOTAL_CELLS> cells;
-  std::array<uint8_t, TOTAL_CELLS> priority; // 1 = normal crop, 3 = pest/blight hotspot
-  std::array<uint8_t, TOTAL_CELLS> demand;   // 1 = standard spray, 2 = heavy blight spray
+  std::array<uint8_t, TOTAL_CELLS> priority;     // 1 = normal crop, 2 = dense VRA, 3 = pest hotspot
+  std::array<uint8_t, TOTAL_CELLS> demand;       // integer rounded demand
+  std::array<uint8_t, TOTAL_CELLS> dosageTenths; // 5=0.5x, 10=1.0x, 20=2.0x, 30=3.0x
+  std::array<uint8_t, TOTAL_CELLS> elevation;    // 0..4 terrain elevation contour
   std::array<DockHub, 4> hubs;
 
   FieldGrid() : hubs(getDockHubs()) { clear(); }
+
+  inline double getDosage(int idx) const {
+    return dosageTenths[idx] > 0 ? static_cast<double>(dosageTenths[idx]) / 10.0
+                                 : static_cast<double>(demand[idx]);
+  }
 
   static inline int index(int x, int y) { return y * GRID_W + x; }
 
@@ -21,14 +28,19 @@ class FieldGrid {
     return x >= 0 && x < GRID_W && y >= 0 && y < GRID_H;
   }
 
-  inline bool isDockZone(int x, int y) const {
-    for (const auto& h : hubs) {
+  inline int getDockIndexAt(int x, int y) const {
+    for (int i = 0; i < 4; ++i) {
+      const auto& h = hubs[i];
       if (x >= h.startX && x < h.startX + DOCK_SIZE &&
           y >= h.startY && y < h.startY + DOCK_SIZE) {
-        return true;
+        return i;
       }
     }
-    return false;
+    return -1;
+  }
+
+  inline bool isDockZone(int x, int y) const {
+    return getDockIndexAt(x, y) != -1;
   }
 
   inline void setDockHubs(const std::array<DockHub, 4>& newHubs) {
@@ -39,8 +51,10 @@ class FieldGrid {
           int y = oldH.startY + dy;
           if (get(x, y) == DOCKING_HUB) {
             set(x, y, UNCOV_CROP);
-            priority[index(x, y)] = 1;
-            demand[index(x, y)] = 1;
+            int idx = index(x, y);
+            priority[idx] = 1;
+            demand[idx] = 1;
+            dosageTenths[idx] = 10;
           }
         }
       }
@@ -80,6 +94,8 @@ class FieldGrid {
     cells.fill(UNCOV_CROP);
     priority.fill(1);
     demand.fill(1);
+    dosageTenths.fill(10);
+    elevation.fill(0);
     applyDockHubs();
   }
 };
@@ -190,6 +206,7 @@ inline void stampHotspots(FieldGrid& grid, uint32_t seed, int clusterCount = 4) 
             int idx = FieldGrid::index(x, y);
             grid.priority[idx] = 3;
             grid.demand[idx] = 2;
+            grid.dosageTenths[idx] = 20;
           }
         }
       }
@@ -373,6 +390,149 @@ inline FieldGrid generateStructuredOrchard(uint32_t seed,
   }
 
   if (withHotspots) stampHotspots(grid, seed);
+  return grid;
+}
+
+inline FieldGrid generatePatchyHotspots(uint32_t seed, int patchCount = 11) {
+  Mulberry32 rng(seed);
+  FieldGrid grid;
+  grid.clear();
+  for (int y = 0; y < GRID_H; ++y) {
+    for (int x = 0; x < GRID_W; ++x) {
+      if (!grid.isDockZone(x, y)) {
+        grid.set(x, y, FALLOW);
+        grid.priority[FieldGrid::index(x, y)] = 0;
+        grid.demand[FieldGrid::index(x, y)] = 0;
+      }
+    }
+  }
+  struct Patch { int x, y, rx, ry; };
+  std::vector<Patch> patches;
+  int attempts = 0;
+  while (static_cast<int>(patches.size()) < patchCount && attempts < patchCount * 40) {
+    attempts++;
+    int rx = rng.nextInt(2, 3), ry = rng.nextInt(2, 3);
+    int cx = rng.nextInt(5, GRID_W - 6), cy = rng.nextInt(5, GRID_H - 6);
+    bool bad = false;
+    for (const auto& h : grid.hubs) {
+      if (std::abs(cx - h.center.x) <= rx + 3 && std::abs(cy - h.center.y) <= ry + 3) { bad = true; break; }
+    }
+    if (bad) continue;
+    for (const auto& p : patches) {
+      if (std::abs(cx - p.x) <= rx + p.rx + 2 && std::abs(cy - p.y) <= ry + p.ry + 2) { bad = true; break; }
+    }
+    if (bad) continue;
+    bool isHot = static_cast<int>(patches.size()) < (patchCount * 55 + 99) / 100;
+    patches.push_back({cx, cy, rx, ry});
+    for (int dy = -ry; dy <= ry; ++dy) {
+      for (int dx = -rx; dx <= rx; ++dx) {
+        int px = cx + dx, py = cy + dy;
+        if (FieldGrid::inBounds(px, py) && !grid.isDockZone(px, py)) {
+          grid.set(px, py, UNCOV_CROP);
+          int idx = FieldGrid::index(px, py);
+          grid.priority[idx] = isHot ? 3 : 1;
+          grid.demand[idx] = isHot ? 2 : 1;
+        }
+      }
+    }
+  }
+  grid.applyDockHubs();
+  return grid;
+}
+
+inline FieldGrid generateTerracedMaze(uint32_t seed, bool withHotspots = true) {
+  Mulberry32 rng(seed);
+  FieldGrid grid;
+  grid.clear();
+  for (int y = 5; y <= 34; y += 3) {
+    bool dirRight = (((y - 5) / 3 + static_cast<int>(seed & 1)) % 2) == 0;
+    int gateA = dirRight ? rng.nextInt(28, 34) : rng.nextInt(5, 11);
+    int gateB = rng.nextInt(16, 23);
+    for (int x = 4; x <= 35; ++x) {
+      bool inGate = (x >= gateA && x <= gateA + 1) || (x >= gateB && x <= gateB + 1);
+      if (!inGate && !grid.isDockZone(x, y)) grid.set(x, y, OBSTACLE);
+    }
+  }
+  for (int x = 8; x <= 32; x += 6) {
+    for (int y = 6; y <= 33; ++y) {
+      if ((y - 5) % 3 == 0) continue;
+      if ((y - 5) % 3 == 1 && rng.chance(0.75) && !grid.isDockZone(x, y)) grid.set(x, y, OBSTACLE);
+    }
+  }
+  for (const auto& h : grid.hubs) {
+    for (int dy = -2; dy <= 2; ++dy) {
+      for (int dx = -2; dx <= 2; ++dx) {
+        int cx = h.center.x + dx, cy = h.center.y + dy;
+        if (FieldGrid::inBounds(cx, cy) && grid.get(cx, cy) == OBSTACLE) grid.set(cx, cy, UNCOV_CROP);
+      }
+    }
+  }
+  grid.applyDockHubs();
+  if (!validateConnectivityBFS(grid).isValid) {
+    for (int y = 4; y <= 35; ++y) {
+      if (grid.get(4, y) == OBSTACLE) grid.set(4, y, UNCOV_CROP);
+      if (grid.get(35, y) == OBSTACLE) grid.set(35, y, UNCOV_CROP);
+    }
+    grid.applyDockHubs();
+    if (!validateConnectivityBFS(grid).isValid) {
+      for (int y = 1; y < GRID_H - 1; ++y) {
+        if (grid.get(20, y) == OBSTACLE) grid.set(20, y, UNCOV_CROP);
+      }
+      grid.applyDockHubs();
+    }
+  }
+  for (int y = 0; y < GRID_H; ++y) {
+    uint8_t band = static_cast<uint8_t>(std::min(3, (y * 4) / GRID_H));
+    for (int x = 0; x < GRID_W; ++x) {
+      if (grid.get(x, y) != OBSTACLE) grid.elevation[FieldGrid::index(x, y)] = band;
+    }
+  }
+  if (withHotspots) stampHotspots(grid, seed, 3);
+  return grid;
+}
+
+inline FieldGrid generateSlopedVra(uint32_t seed, bool withHotspots = true) {
+  Mulberry32 rng(seed);
+  FieldGrid grid;
+  grid.clear();
+  int peakX = rng.nextInt(15, 24), peakY = rng.nextInt(15, 24);
+  for (int y = 0; y < GRID_H; ++y) {
+    for (int x = 0; x < GRID_W; ++x) {
+      double dist = std::hypot(static_cast<double>(x - peakX), static_cast<double>(y - peakY));
+      int elev = std::max(0, std::min(4, static_cast<int>(std::round(4.4 - dist / 4.2))));
+      int idx = FieldGrid::index(x, y);
+      grid.elevation[idx] = static_cast<uint8_t>(elev);
+      if (!grid.isDockZone(x, y)) {
+        double wave = std::sin((x + static_cast<int>(seed)) * 0.25) + std::cos((y - static_cast<int>(seed)) * 0.25);
+        if (wave > 0.75) {
+          grid.demand[idx] = 2;
+          grid.dosageTenths[idx] = 20;
+          grid.priority[idx] = 2;
+        }
+      }
+    }
+  }
+  int placed = 0, attempts = 0;
+  while (placed < 10 && attempts < 300) {
+    attempts++;
+    int x = rng.nextInt(5, GRID_W - 6), y = rng.nextInt(5, GRID_H - 6);
+    if (grid.isDockZone(x, y) || grid.get(x, y) == OBSTACLE) continue;
+    bool nearD = false;
+    for (const auto& h : grid.hubs) {
+      if (std::abs(x - h.center.x) <= 2 && std::abs(y - h.center.y) <= 2) { nearD = true; break; }
+    }
+    if (nearD) continue;
+    grid.set(x, y, OBSTACLE);
+    placed++;
+  }
+  grid.applyDockHubs();
+  if (!validateConnectivityBFS(grid).isValid) {
+    for (int i = 0; i < TOTAL_CELLS; ++i) {
+      if (grid.cells[i] == OBSTACLE) grid.cells[i] = UNCOV_CROP;
+    }
+    grid.applyDockHubs();
+  }
+  if (withHotspots) stampHotspots(grid, seed, 5);
   return grid;
 }
 

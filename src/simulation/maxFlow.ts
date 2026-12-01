@@ -148,10 +148,13 @@ export function computeDockMinCutEdmondsKarp(grid: FieldGrid): MinCutResult {
 
 /**
  * Voronoi multi-source BFS assignment across active UAVs.
+ * Supports multiple UAVs sharing the same home dock by seeding shared-dock UAVs
+ * at distinct neighboring dock-pad cells so each receives a balanced territory.
  */
 export function assignVoronoiSectors(
   grid: FieldGrid,
-  activeUavs: readonly boolean[] = [true, true, true, true]
+  activeUavs: readonly boolean[] = [true, true, true, true],
+  uavDockIndices?: readonly number[]
 ): Int8Array {
   const W = grid.width;
   const H = grid.height;
@@ -163,13 +166,46 @@ export function assignVoronoiSectors(
   let tail = 0;
 
   const hubs = grid.getDockHubs();
-  for (let u = 0; u < hubs.length; u++) {
+  const seedOffsets: [number, number][] = [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1],
+    [1, 1],
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+  ];
+  const dockUseCount = [0, 0, 0, 0];
+
+  for (let u = 0; u < activeUavs.length; u++) {
     if (!activeUavs[u]) continue;
-    const c = hubs[u].centerCoordinates;
+    const dockIdx = uavDockIndices ? (uavDockIndices[u] ?? u) : u;
+    const hub = hubs[dockIdx];
+    if (!hub) continue;
+    const c = hub.centerCoordinates;
     if (!grid.isTraversable(c.x, c.y)) continue;
-    owner[grid.getIndex(c.x, c.y)] = u;
-    queue[tail++] = c.x;
-    queue[tail++] = c.y;
+
+    const occurrence = dockUseCount[dockIdx]++;
+    let sx = c.x;
+    let sy = c.y;
+    for (let k = occurrence; k < seedOffsets.length; k++) {
+      const candX = c.x + seedOffsets[k][0];
+      const candY = c.y + seedOffsets[k][1];
+      if (grid.isInBounds(candX, candY) && grid.isTraversable(candX, candY) && owner[candY * W + candX] === -1) {
+        sx = candX;
+        sy = candY;
+        break;
+      }
+    }
+
+    const sIdx = grid.getIndex(sx, sy);
+    if (owner[sIdx] === -1) {
+      owner[sIdx] = u;
+      queue[tail++] = sx;
+      queue[tail++] = sy;
+    }
   }
 
   while (head < tail) {
@@ -199,11 +235,12 @@ export function assignVoronoiSectors(
  */
 export function assignFlowBalancedSectors(
   grid: FieldGrid,
-  activeUavs: readonly boolean[] = [true, true, true, true]
+  activeUavs: readonly boolean[] = [true, true, true, true],
+  uavDockIndices?: readonly number[]
 ): Int8Array {
   const W = grid.width;
   const H = grid.height;
-  const owner = assignVoronoiSectors(grid, activeUavs);
+  const owner = assignVoronoiSectors(grid, activeUavs, uavDockIndices);
 
   const activeCount = activeUavs.filter(Boolean).length;
   if (activeCount <= 1) return owner;

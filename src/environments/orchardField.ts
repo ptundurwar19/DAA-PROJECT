@@ -7,7 +7,7 @@
  */
 
 import { FieldGrid } from '../simulation/FieldGrid';
-import { CellType, DOCK_SIZE, DockingHubConfig, GRID_WIDTH, GRID_HEIGHT } from '../simulation/types';
+import { CellType, DOCK_SIZE, DockingHubConfig, GRID_WIDTH, GRID_HEIGHT, ObstacleKind } from '../simulation/types';
 import { SeededRNG } from '../simulation/rng';
 import { validateFieldConnectivity } from '../simulation/connectivity';
 import { stampPestHotspots } from './hotspotField';
@@ -156,19 +156,21 @@ export function generateStructuredOrchard(options: OrchardFieldOptions): FieldGr
   // 4. Mirror the 20x20 quadrant to all 4 quadrants (40x40 total)
   for (let y = 0; y < halfH; y++) {
     for (let x = 0; x < halfW; x++) {
-      const val = getQ(x, y) === 1 ? CellType.OBSTACLE : CellType.UNCOV_CROP;
+      const isTree = getQ(x, y) === 1;
+      const val = isTree ? CellType.OBSTACLE : CellType.UNCOV_CROP;
+      const kind = isTree ? ObstacleKind.TREE_CANOPY : undefined;
 
       // Quadrant 1: Top-Left (x, y)
-      grid.setCell(x, y, val);
+      grid.setCell(x, y, val, kind);
 
       // Quadrant 2: Top-Right (mirrored X)
-      grid.setCell(GRID_WIDTH - 1 - x, y, val);
+      grid.setCell(GRID_WIDTH - 1 - x, y, val, kind);
 
       // Quadrant 3: Bottom-Left (mirrored Y)
-      grid.setCell(x, GRID_HEIGHT - 1 - y, val);
+      grid.setCell(x, GRID_HEIGHT - 1 - y, val, kind);
 
       // Quadrant 4: Bottom-Right (mirrored X & Y)
-      grid.setCell(GRID_WIDTH - 1 - x, GRID_HEIGHT - 1 - y, val);
+      grid.setCell(GRID_WIDTH - 1 - x, GRID_HEIGHT - 1 - y, val, kind);
     }
   }
 

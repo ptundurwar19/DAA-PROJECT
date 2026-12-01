@@ -58,10 +58,27 @@ class StateMinHeap {
   std::vector<Node> heap_;
 };
 
-// Multi-source Reverse Dijkstra Oracle over (cell, heading) with wind anisotropy & turn penalties
+inline double edgeFlightCost(int fromElev,
+                             int toElev,
+                             uint8_t fromH,
+                             uint8_t toH,
+                             const EnergyConfig& cfg,
+                             const WindConfig& wind,
+                             double tankRatio) {
+  int turns = countTurns90(fromH, toH);
+  double moveMult = windMoveMultiplier(toH, wind);
+  int dz = toElev - fromElev;
+  double slope = dz > 0 ? cfg.slopeClimbEnergy * dz : (dz < 0 ? -0.15 * cfg.slopeClimbEnergy * (-dz) : 0.0);
+  double baseFlight = std::max(0.35 * cfg.moveEnergy, cfg.moveEnergy * moveMult + slope);
+  double payload = baseFlight * cfg.payloadWeightFactor * tankRatio;
+  return baseFlight + payload + turns * cfg.turnEnergy;
+}
+
+// Multi-source Reverse Dijkstra Oracle over (cell, heading) with wind anisotropy, slope & turn penalties
 class WindTurnOracle {
  public:
-  WindTurnOracle(const FieldGrid& grid, const EnergyConfig& cfg, const WindConfig& wind) {
+  WindTurnOracle(const FieldGrid& grid, const EnergyConfig& cfg, const WindConfig& wind)
+      : payloadWeightFactor_(cfg.payloadWeightFactor) {
     minEnergy_.fill(std::numeric_limits<double>::infinity());
     nearestDock_.fill(-1);
 
@@ -95,10 +112,10 @@ class WindTurnOracle {
       if (!grid.isTraversable(px, py)) continue;
       int pIdx = FieldGrid::index(px, py);
 
-      double moveMult = windMoveMultiplier(nh, wind);
+      int fromElev = grid.elevation[pIdx];
+      int toElev = grid.elevation[cIdx];
       for (int ph = 0; ph < 4; ++ph) {
-        int turns = countTurns90(static_cast<uint8_t>(ph), nh);
-        double stepCost = cfg.moveEnergy * moveMult + turns * cfg.turnEnergy;
+        double stepCost = edgeFlightCost(fromElev, toElev, static_cast<uint8_t>(ph), nh, cfg, wind, 0.0);
         double nextCost = cost + stepCost;
         int pState = pIdx * 4 + ph;
         if (nextCost < minEnergy_[pState]) {
@@ -110,8 +127,10 @@ class WindTurnOracle {
     }
   }
 
-  inline double getMinReturnEnergy(int x, int y, uint8_t h) const {
-    return minEnergy_[FieldGrid::index(x, y) * 4 + h];
+  inline double getMinReturnEnergy(int x, int y, uint8_t h, double tankRatio = 0.0) const {
+    double bare = minEnergy_[FieldGrid::index(x, y) * 4 + h];
+    if (std::isinf(bare)) return bare;
+    return bare * (1.0 + payloadWeightFactor_ * std::max(0.0, std::min(1.0, tankRatio)));
   }
 
   inline int getNearestDock(int x, int y, uint8_t h) const {
@@ -119,6 +138,7 @@ class WindTurnOracle {
   }
 
  private:
+  double payloadWeightFactor_;
   std::array<double, TOTAL_CELLS * 4> minEnergy_;
   std::array<int8_t, TOTAL_CELLS * 4> nearestDock_;
 };
@@ -201,12 +221,13 @@ inline PathResult findWindTurnPathAStar(const FieldGrid& grid,
   int goalIdx = FieldGrid::index(goal.x, goal.y);
   int startState = startIdx * 4 + startHeading;
 
-  // Admissible wind-aware lower-bound heuristic
-  double minWindMult = std::max(0.5, 1.0 - 0.65 * wind.windStrength);
+  // Admissible wind & slope lower-bound heuristic
+  double minStepFloor = 0.35 * cfg.moveEnergy;
+  double minWindMult = std::max(minStepFloor, cfg.moveEnergy * std::max(0.5, 1.0 - 0.65 * wind.windStrength));
   auto heuristic = [&](int x, int y) {
     int dx = std::abs(x - goal.x);
     int dy = std::abs(y - goal.y);
-    double manhattan = static_cast<double>(dx + dy) * cfg.moveEnergy * minWindMult;
+    double manhattan = static_cast<double>(dx + dy) * std::min(minStepFloor, minWindMult * 0.7);
     double turnLB = (dx > 0 && dy > 0) ? cfg.turnEnergy : 0.0;
     return manhattan + turnLB;
   };
@@ -217,7 +238,8 @@ inline PathResult findWindTurnPathAStar(const FieldGrid& grid,
   int goalState = -1;
 
   while (!heap.empty()) {
-    int state = heap.pop().first;
+    auto popped = heap.pop();
+    int state = popped.first;
     int cIdx = state >> 2;
     if (cIdx == goalIdx) {
       goalState = state;
@@ -228,16 +250,18 @@ inline PathResult findWindTurnPathAStar(const FieldGrid& grid,
     uint8_t ch = static_cast<uint8_t>(state & 3);
     int cx = cIdx % GRID_W;
     int cy = cIdx / GRID_W;
+    if (popped.second - heuristic(cx, cy) > currG + 1e-9) continue;
+    int fromElev = grid.elevation[cIdx];
 
     for (uint8_t nh = 0; nh < 4; ++nh) {
       int nx = cx + DX[nh];
       int ny = cy + DY[nh];
       if (!grid.isTraversable(nx, ny)) continue;
 
-      int turns = countTurns90(ch, nh);
-      double stepCost = cfg.moveEnergy * windMoveMultiplier(nh, wind) + turns * cfg.turnEnergy;
+      int nIdx = FieldGrid::index(nx, ny);
+      double stepCost = edgeFlightCost(fromElev, grid.elevation[nIdx], ch, nh, cfg, wind, 0.5);
       double tentG = currG + stepCost;
-      int nState = FieldGrid::index(nx, ny) * 4 + nh;
+      int nState = nIdx * 4 + nh;
 
       if (tentG < gScore[nState]) {
         gScore[nState] = tentG;
@@ -531,6 +555,8 @@ inline std::vector<Coord> buildHeldKarpClusterTour(const FieldGrid& grid,
           clusters.back().cells.begin(),
           clusters.back().cells.end());
       clusters[clusters.size() - 2].exit = clusters.back().exit;
+      clusters[clusters.size() - 2].prioritySum += clusters.back().prioritySum;
+      clusters[clusters.size() - 2].demandSum += clusters.back().demandSum;
       clusters.pop_back();
     }
     K = 12;

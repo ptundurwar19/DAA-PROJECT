@@ -1,5 +1,5 @@
 /**
- * Wind/Turn-Penalized A* Pathfinding & Multi-Source Reverse Dijkstra Dock Energy Oracle.
+ * Wind/Slope/Turn-Penalized A* Pathfinding & Multi-Source Reverse Dijkstra Dock Energy Oracle.
  * DAA Syllabus Unit I & III: Graph Search & Precomputed Shortest-Cost Field.
  * State space: (cellIndex, heading) => 1600 * 4 = 6400 states.
  * STRICT CONSTRAINT: Pure TypeScript; ZERO React/DOM dependencies.
@@ -108,14 +108,38 @@ class StateMinHeap {
   }
 }
 
+function edgeFlightCost(
+  fromElev: number,
+  toElev: number,
+  fromHeading: Heading,
+  toHeading: Heading,
+  energyConfig: EnergyConfig,
+  windConfig: WindConfig,
+  tankRatio: number
+): number {
+  const turns = countTurns90(fromHeading, toHeading);
+  const moveMult = windMoveMultiplier(toHeading, windConfig);
+  const dz = toElev - fromElev;
+  const slope =
+    dz > 0
+      ? energyConfig.slopeClimbEnergy * dz
+      : dz < 0
+      ? -0.15 * energyConfig.slopeClimbEnergy * Math.abs(dz)
+      : 0;
+  const baseFlight = Math.max(0.35 * energyConfig.moveEnergy, energyConfig.moveEnergy * moveMult + slope);
+  const payload = baseFlight * energyConfig.payloadWeightFactor * tankRatio;
+  return baseFlight + payload + turns * energyConfig.turnEnergy;
+}
+
 /**
  * Precomputed multi-source Reverse Dijkstra oracle over (cell, heading) states
- * incorporating wind anisotropy and 90-degree turn penalties.
+ * incorporating wind anisotropy, terrain slope climb, and 90-degree turn penalties.
  */
 export class DockEnergyOracle {
   private readonly minEnergy: Float64Array;
   private readonly nearestDock: Int8Array;
   private readonly width: number;
+  private readonly payloadWeightFactor: number;
 
   constructor(
     grid: FieldGrid,
@@ -123,6 +147,7 @@ export class DockEnergyOracle {
     windConfig: WindConfig = DEFAULT_WIND_CONFIG
   ) {
     this.width = grid.width;
+    this.payloadWeightFactor = energyConfig.payloadWeightFactor;
     const numStates = grid.totalCells * 4;
     this.minEnergy = new Float64Array(numStates);
     this.minEnergy.fill(Number.POSITIVE_INFINITY);
@@ -160,10 +185,18 @@ export class DockEnergyOracle {
       if (!grid.isTraversable(px, py)) continue;
 
       const pIdx = py * this.width + px;
-      const moveMult = windMoveMultiplier(nh, windConfig);
+      const fromElev = grid.getElevationByIndex(pIdx);
+      const toElev = grid.getElevationByIndex(cIdx);
       for (let ph = 0; ph < 4; ph++) {
-        const turns = countTurns90(ph as Heading, nh);
-        const stepCost = energyConfig.moveEnergy * moveMult + turns * energyConfig.turnEnergy;
+        const stepCost = edgeFlightCost(
+          fromElev,
+          toElev,
+          ph as Heading,
+          nh,
+          energyConfig,
+          windConfig,
+          0 // Bare cost; caller scales by (1 + payloadWeightFactor * tankRatio)
+        );
         const nextCost = priority + stepCost;
         const pState = pIdx * 4 + ph;
         if (nextCost < this.minEnergy[pState]) {
@@ -175,9 +208,12 @@ export class DockEnergyOracle {
     }
   }
 
-  public getMinReturnEnergy(x: number, y: number, heading: Heading): number {
+  public getMinReturnEnergy(x: number, y: number, heading: Heading, tankRatio = 0): number {
     const state = (y * this.width + x) * 4 + heading;
-    return this.minEnergy[state];
+    const bare = this.minEnergy[state];
+    if (!Number.isFinite(bare)) return bare;
+    // Upper bound accounting for payload mass on return flight
+    return bare * (1 + this.payloadWeightFactor * Math.max(0, Math.min(1, tankRatio)));
   }
 
   public getNearestDockIndex(x: number, y: number, heading: Heading): number {
@@ -187,7 +223,7 @@ export class DockEnergyOracle {
 }
 
 /**
- * Wind & Turn-Penalized A* Search from (start, startHeading) to a target coordinate.
+ * Wind, Slope & Turn-Penalized A* Search from (start, startHeading) to a target coordinate.
  */
 export function findWindTurnPathAStar(
   grid: FieldGrid,
@@ -195,7 +231,8 @@ export function findWindTurnPathAStar(
   startHeading: Heading,
   goal: Coordinates,
   energyConfig: EnergyConfig,
-  windConfig: WindConfig = DEFAULT_WIND_CONFIG
+  windConfig: WindConfig = DEFAULT_WIND_CONFIG,
+  tankRatio = 0.5
 ): PathResult | null {
   if (!grid.isTraversable(start.x, start.y) || !grid.isTraversable(goal.x, goal.y)) {
     return null;
@@ -221,11 +258,12 @@ export function findWindTurnPathAStar(
   const goalIdx = grid.getIndex(goal.x, goal.y);
   const startState = startIdx * 4 + startHeading;
 
-  const minWindMult = Math.max(0.5, 1.0 - 0.65 * windConfig.windStrength);
+  const minStepFloor = 0.35 * energyConfig.moveEnergy;
+  const minWindMult = Math.max(minStepFloor, energyConfig.moveEnergy * Math.max(0.5, 1.0 - 0.65 * windConfig.windStrength));
   const heuristic = (x: number, y: number): number => {
     const dx = Math.abs(x - goal.x);
     const dy = Math.abs(y - goal.y);
-    const manhattan = (dx + dy) * energyConfig.moveEnergy * minWindMult;
+    const manhattan = (dx + dy) * Math.min(minStepFloor, minWindMult * 0.7);
     const minTurn = dx > 0 && dy > 0 ? energyConfig.turnEnergy : 0;
     return manhattan + minTurn;
   };
@@ -237,7 +275,7 @@ export function findWindTurnPathAStar(
   let goalState = -1;
 
   while (!heap.isEmpty()) {
-    const { state } = heap.pop();
+    const { state, priority } = heap.pop();
     const cIdx = state >> 2;
 
     if (cIdx === goalIdx) {
@@ -249,6 +287,8 @@ export function findWindTurnPathAStar(
     const ch = (state & 3) as Heading;
     const cx = cIdx % grid.width;
     const cy = Math.floor(cIdx / grid.width);
+    if (priority - heuristic(cx, cy) > currG + 1e-9) continue;
+    const fromElev = grid.getElevationByIndex(cIdx);
 
     for (let nh = 0; nh < 4; nh++) {
       const [dx, dy] = HEADING_DELTAS[nh];
@@ -256,13 +296,18 @@ export function findWindTurnPathAStar(
       const ny = cy + dy;
       if (!grid.isTraversable(nx, ny)) continue;
 
-      const turns = countTurns90(ch, nh as Heading);
-      const stepCost =
-        energyConfig.moveEnergy * windMoveMultiplier(nh as Heading, windConfig) +
-        turns * energyConfig.turnEnergy;
-      const tentativeG = currG + stepCost;
-
       const nIdx = ny * grid.width + nx;
+      const toElev = grid.getElevationByIndex(nIdx);
+      const stepCost = edgeFlightCost(
+        fromElev,
+        toElev,
+        ch,
+        nh as Heading,
+        energyConfig,
+        windConfig,
+        tankRatio
+      );
+      const tentativeG = currG + stepCost;
       const nState = nIdx * 4 + nh;
 
       if (tentativeG < gScore[nState]) {
@@ -281,7 +326,7 @@ export function findWindTurnPathAStar(
 export const findTurnAwarePathAStar = findWindTurnPathAStar;
 
 /**
- * Finds the minimum-cost dock path accounting for wind, turns, and optional dock queue load.
+ * Finds the minimum-cost dock path accounting for wind, slope, turns, payload, and dock queue load.
  */
 export function findBestDockPathAStar(
   grid: FieldGrid,
@@ -289,7 +334,8 @@ export function findBestDockPathAStar(
   startHeading: Heading,
   energyConfig: EnergyConfig,
   windConfig: WindConfig,
-  dockQueuePenalty?: readonly number[]
+  dockQueuePenalty?: readonly number[],
+  tankRatio = 0.25
 ): DockPathResult | null {
   let best: DockPathResult | null = null;
   let bestScore = Number.POSITIVE_INFINITY;
@@ -303,7 +349,8 @@ export function findBestDockPathAStar(
       startHeading,
       hub.centerCoordinates,
       energyConfig,
-      windConfig
+      windConfig,
+      tankRatio
     );
     if (res) {
       const score = res.energyCost + (dockQueuePenalty ? dockQueuePenalty[d] : 0);

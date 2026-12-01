@@ -1,0 +1,476 @@
+import React, { useState } from 'react';
+import {
+  ALGORITHM_CATALOG,
+  ALL_ALGORITHMS,
+  BenchmarkComparisonRow,
+  EnergyConfig,
+  FleetSize,
+  PlannerAlgorithm,
+  SimulationRunRecord,
+  WindConfig,
+} from '../simulation/plannerTypes';
+import { TopologyType } from '../simulation/types';
+import { FieldGrid } from '../simulation/FieldGrid';
+import { compareAlgorithmsOnField } from '../simulation/planners';
+import { generateOpenAcreage } from '../environments/openField';
+import { generateStructuredOrchard } from '../environments/orchardField';
+import { generatePatchyHotspotsField } from '../environments/patchyHotspotField';
+import { generateTerracedMazeField } from '../environments/terracedMazeField';
+import { generateSlopedVraField } from '../environments/slopedVraField';
+import { ResultsLedger } from './ResultsLedger';
+import {
+  BarChart3,
+  Cpu,
+  Download,
+  FlaskConical,
+  Trophy,
+  BookOpen,
+  Layers,
+} from 'lucide-react';
+
+interface BenchmarkLabProps {
+  baseGrid: FieldGrid;
+  topology: TopologyType;
+  seed: number;
+  fleetSize: FleetSize;
+  windConfig: WindConfig;
+  energyConfig: EnergyConfig;
+  selectedCompareAlgos: PlannerAlgorithm[];
+  onToggleCompareAlgo: (algo: PlannerAlgorithm) => void;
+  comparisonRows: BenchmarkComparisonRow[] | null;
+  comparisonSource: 'TS' | 'CPP14' | null;
+  isComparingCpp: boolean;
+  onRunComparison: (useCpp: boolean) => void;
+  onExportCsv: () => void;
+  runHistory: SimulationRunRecord[];
+  onClearHistory: () => void;
+  onExportHistoryCsv: () => void;
+}
+
+interface MultiFieldRow {
+  topology: string;
+  winner: PlannerAlgorithm;
+  avgEnergies: Record<PlannerAlgorithm, number>;
+  bestSavingsPct: number;
+}
+
+export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
+  topology,
+  seed,
+  fleetSize,
+  windConfig,
+  energyConfig,
+  selectedCompareAlgos,
+  onToggleCompareAlgo,
+  comparisonRows,
+  comparisonSource,
+  isComparingCpp,
+  onRunComparison,
+  onExportCsv,
+  runHistory,
+  onClearHistory,
+  onExportHistoryCsv,
+}) => {
+  const [subTab, setSubTab] = useState<'ACTIVE' | 'MATRIX' | 'LEDGER' | 'RESEARCH'>('ACTIVE');
+  const [matrixRows, setMatrixRows] = useState<MultiFieldRow[] | null>(null);
+  const [isRunningMatrix, setIsRunningMatrix] = useState(false);
+
+  const handleRunMultiFieldMatrix = () => {
+    setIsRunningMatrix(true);
+    window.setTimeout(() => {
+      const seeds = [1, 2, 3, 4, 5];
+      const suites: { name: string; gen: (s: number) => FieldGrid }[] = [
+        { name: 'Open Acreage (Flat)', gen: (s) => generateOpenAcreage({ seed: s, sparsePylonCount: 5 }) },
+        {
+          name: 'Structured Orchard',
+          gen: (s) => generateStructuredOrchard({ seed: s, rowSpacing: 3, passageFrequency: 0.35, barrierClusters: 2 }),
+        },
+        { name: 'Patchy Hotspots', gen: (s) => generatePatchyHotspotsField({ seed: s, patchCount: 11 }) },
+        { name: 'Terraced Maze', gen: (s) => generateTerracedMazeField({ seed: s }) },
+        { name: 'Sloped VRA Terrain', gen: (s) => generateSlopedVraField({ seed: s }) },
+      ];
+
+      const out: MultiFieldRow[] = suites.map((suite) => {
+        const sums: Record<PlannerAlgorithm, number> = {
+          GREEDY_BASELINE: 0,
+          BOUSTROPHEDON_SWEEP: 0,
+          ASTAR_BACKTRACK: 0,
+          DP_HELD_KARP: 0,
+          PROPOSED_FLOW_STC_V3: 0,
+          SA_2OPT_VRA: 0,
+        };
+        for (const s of seeds) {
+          const g = suite.gen(s);
+          const rows = compareAlgorithmsOnField(g, energyConfig, windConfig, ALL_ALGORITHMS, fleetSize);
+          for (const r of rows) {
+            sums[r.algorithm] += r.metrics.totalEnergy;
+          }
+        }
+        const avgs = { ...sums };
+        let winner: PlannerAlgorithm = 'GREEDY_BASELINE';
+        let bestE = Number.POSITIVE_INFINITY;
+        for (const algo of ALL_ALGORITHMS) {
+          avgs[algo] = sums[algo] / seeds.length;
+          if (avgs[algo] < bestE) {
+            bestE = avgs[algo];
+            winner = algo;
+          }
+        }
+        const baseE = avgs.GREEDY_BASELINE;
+        const bestSavingsPct = baseE > 0 ? ((baseE - bestE) / baseE) * 100 : 0;
+        return { topology: suite.name, winner, avgEnergies: avgs, bestSavingsPct };
+      });
+
+      setMatrixRows(out);
+      setIsRunningMatrix(false);
+    }, 20);
+  };
+
+  const bestActiveAlgo = comparisonRows
+    ? [...comparisonRows].sort((a, b) => a.metrics.totalEnergy - b.metrics.totalEnergy)[0]?.algorithm
+    : null;
+
+  return (
+    <div className="max-w-7xl w-full mx-auto px-4 py-5 sm:px-6 flex flex-col gap-5">
+      {/* Top Benchmark Lab Header & Sub-Navigation */}
+      <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm sm:text-base font-bold font-mono text-white flex items-center gap-2">
+            <FlaskConical className="w-4 h-4 text-violet-400" />
+            <span>DAA Benchmark &amp; Empirical Evaluation Lab</span>
+          </h2>
+          <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+            Separated from live mission sim • Active Config: {topology} (#{seed}) • {fleetSize} UAV(s) • Wind{' '}
+            {windConfig.windStrength > 0
+              ? `${['N', 'E', 'S', 'W'][windConfig.windDirection]} ${Math.round(windConfig.windStrength * 100)}%`
+              : 'Calm'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap bg-slate-950 p-1 rounded-xl border border-slate-800 text-[11px] font-mono gap-1">
+          {(
+            [
+              { id: 'ACTIVE', label: 'Active Field Bench' },
+              { id: 'MATRIX', label: '5-Field Winner Matrix' },
+              { id: 'LEDGER', label: `Run Ledger (${runHistory.length})` },
+              { id: 'RESEARCH', label: 'DAA & Research Gaps' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id)}
+              className={`px-3 py-1.5 rounded-lg transition-colors ${
+                subTab === t.id
+                  ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40 font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Subtab 1: Active Field 6-Algorithm Benchmark */}
+      {subTab === 'ACTIVE' && (
+        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-mono font-semibold text-slate-200">
+              <BarChart3 className="w-4 h-4 text-cyan-400" />
+              <span>
+                Compare Algorithms ({selectedCompareAlgos.length}/6)
+                {comparisonSource && (
+                  <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">
+                    {comparisonSource === 'CPP14' ? 'Native C++14 Engine' : 'In-Browser TS Engine'}
+                  </span>
+                )}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onRunComparison(false)}
+                className="px-3 py-1.5 bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 rounded-lg text-xs font-mono font-semibold transition-colors"
+              >
+                Run TS Benchmark
+              </button>
+              <button
+                type="button"
+                disabled={isComparingCpp}
+                onClick={() => onRunComparison(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 rounded-lg text-xs font-mono font-semibold transition-colors"
+                title="Execute native C++14 uav_v3.exe binary via Vite bridge"
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span>{isComparingCpp ? 'Running...' : 'Run C++14 Engine'}</span>
+              </button>
+              {comparisonRows && (
+                <button
+                  type="button"
+                  onClick={onExportCsv}
+                  className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-mono"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>CSV</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {ALL_ALGORITHMS.map((id) => {
+              const checked = selectedCompareAlgos.includes(id);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onToggleCompareAlgo(id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-colors ${
+                    checked
+                      ? 'bg-slate-800 text-cyan-300 border-cyan-500/40'
+                      : 'bg-slate-950 text-slate-500 border-slate-800 hover:text-slate-300'
+                  }`}
+                >
+                  {checked ? '✓ ' : '+ '}
+                  {ALGORITHM_CATALOG[id].shortName}
+                </button>
+              );
+            })}
+          </div>
+
+          {comparisonRows ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs font-mono">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-2 pr-3">Algorithm</th>
+                    <th className="py-2 px-2">DAA Paradigm</th>
+                    <th className="py-2 px-2 text-right">Cov%</th>
+                    <th className="py-2 px-2 text-right">Energy</th>
+                    <th className="py-2 px-2 text-right">Saved</th>
+                    <th className="py-2 px-2 text-right">Turns</th>
+                    <th className="py-2 px-2 text-right">Rev%</th>
+                    <th className="py-2 px-2 text-right">HotLat</th>
+                    <th className="py-2 px-2 text-right">SprayEff</th>
+                    <th className="py-2 px-2 text-right">Ticks</th>
+                    <th className="py-2 pl-2 text-right">ms</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {comparisonRows.map((row) => {
+                    const isWinner = row.algorithm === bestActiveAlgo;
+                    const saved = row.energySavingsVsBaselinePercent;
+                    const meta = ALGORITHM_CATALOG[row.algorithm];
+                    return (
+                      <tr
+                        key={row.algorithm}
+                        className={`border-b border-slate-800/60 ${
+                          isWinner ? 'bg-emerald-950/30 text-emerald-200 font-semibold' : 'text-slate-300'
+                        }`}
+                      >
+                        <td className="py-2 pr-3 flex items-center gap-1.5">
+                          {isWinner && <Trophy className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+                          <span>{meta.shortName}</span>
+                        </td>
+                        <td className="py-2 px-2 text-slate-400 text-[11px]">{meta.syllabusTag}</td>
+                        <td className="py-2 px-2 text-right">{row.metrics.coveragePercent.toFixed(1)}%</td>
+                        <td className="py-2 px-2 text-right text-amber-300">
+                          {row.metrics.totalEnergy.toFixed(1)}
+                        </td>
+                        <td
+                          className={`py-2 px-2 text-right ${
+                            saved > 0 ? 'text-emerald-400' : 'text-slate-400'
+                          }`}
+                        >
+                          {row.algorithm === 'GREEDY_BASELINE'
+                            ? '—'
+                            : `${saved >= 0 ? '+' : ''}${saved.toFixed(1)}%`}
+                        </td>
+                        <td className="py-2 px-2 text-right">{row.metrics.totalTurns90}</td>
+                        <td className="py-2 px-2 text-right">{row.metrics.revisitPercent.toFixed(1)}%</td>
+                        <td className="py-2 px-2 text-right">{row.metrics.avgHotspotLatency.toFixed(0)}t</td>
+                        <td className="py-2 px-2 text-right">{row.metrics.sprayEfficiencyPercent.toFixed(1)}%</td>
+                        <td className="py-2 px-2 text-right text-cyan-300">{row.metrics.makespanTicks}</td>
+                        <td className="py-2 pl-2 text-right">{row.metrics.computeTimeMs.toFixed(1)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-5 text-center text-xs font-mono text-slate-400">
+              Click <strong className="text-cyan-300">Run TS Benchmark</strong> (supports all custom Field Designer edits) or{' '}
+              <strong className="text-emerald-300">Run C++14 Engine</strong> to evaluate all selected paradigms on the active field.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Subtab 2: 5-Field Winner Matrix */}
+      {subTab === 'MATRIX' && (
+        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-mono font-semibold text-slate-200 flex items-center gap-2">
+                <Layers className="w-4 h-4 text-amber-400" />
+                <span>Multi-Topology Winner Matrix (5 Field Types × 5 Seeds)</span>
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                Empirically demonstrates how different field structures favor different DAA algorithms.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isRunningMatrix}
+              onClick={handleRunMultiFieldMatrix}
+              className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 text-amber-300 border border-amber-500/40 rounded-lg text-xs font-mono font-semibold"
+            >
+              {isRunningMatrix ? 'Running 25 Missions...' : 'Run 5-Field DAA Matrix'}
+            </button>
+          </div>
+
+          {matrixRows ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs font-mono">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-2 pr-3">Field Topology</th>
+                    {ALL_ALGORITHMS.map((a) => (
+                      <th key={a} className="py-2 px-2 text-right">
+                        {ALGORITHM_CATALOG[a].shortName}
+                      </th>
+                    ))}
+                    <th className="py-2 pl-3 text-right">Winner (Saved%)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {matrixRows.map((row) => (
+                    <tr key={row.topology} className="border-b border-slate-800/60 text-slate-300">
+                      <td className="py-2.5 pr-3 font-semibold text-white">{row.topology}</td>
+                      {ALL_ALGORITHMS.map((a) => {
+                        const isWin = a === row.winner;
+                        return (
+                          <td
+                            key={a}
+                            className={`py-2.5 px-2 text-right ${
+                              isWin ? 'text-emerald-300 font-bold bg-emerald-950/30' : 'text-slate-400'
+                            }`}
+                          >
+                            {row.avgEnergies[a].toFixed(0)}
+                          </td>
+                        );
+                      })}
+                      <td className="py-2.5 pl-3 text-right">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold">
+                          <Trophy className="w-3 h-3" />
+                          {ALGORITHM_CATALOG[row.winner].shortName} (+{row.bestSavingsPct.toFixed(1)}%)
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-5 text-center text-xs font-mono text-slate-400">
+              Click <strong className="text-amber-300">Run 5-Field DAA Matrix</strong> to verify why no single algorithm dominates every agricultural terrain.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Subtab 3: Run Ledger */}
+      {subTab === 'LEDGER' && (
+        <ResultsLedger
+          runs={runHistory}
+          onClear={onClearHistory}
+          onExportCsv={onExportHistoryCsv}
+        />
+      )}
+
+      {/* Subtab 4: DAA Paradigms & Precision-Ag Research Gaps */}
+      {subTab === 'RESEARCH' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
+            <h3 className="text-xs font-mono font-bold text-cyan-300 flex items-center gap-2">
+              <BookOpen className="w-4 h-4" />
+              <span>Finalized 6 DAA Algorithms (Complexity &amp; Niche)</span>
+            </h3>
+            <div className="text-[11px] text-slate-400 bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
+              <strong className="text-amber-300">Algorithm Curation Note:</strong> Naive fixed-vertical{' '}
+              <code>DIJKSTRA_SWEEP</code> was removed (dominated on all topologies) and replaced with{' '}
+              <strong>Adaptive Boustrophedon Lawnmower</strong>; we also added{' '}
+              <strong>Simulated Annealing 2-Opt VRA</strong> for sloped/variable-rate terrain and upgraded{' '}
+              <strong>DP Knapsack+Held-Karp</strong> to true obstacle-aware patch clustering.
+            </div>
+            <div className="space-y-2 text-[11px]">
+              {ALL_ALGORITHMS.map((id) => {
+                const m = ALGORITHM_CATALOG[id];
+                return (
+                  <div key={id} className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1 font-mono">
+                      <span className="font-bold text-slate-100">{m.shortName}</span>
+                      <span className="text-cyan-300 text-[10px]">{m.timeComplexity}</span>
+                    </div>
+                    <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
+                      {m.syllabusTag} • Wins: {m.bestForLabel}
+                    </div>
+                    <p className="text-slate-400 mt-1">{m.description}</p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
+            <h3 className="text-xs font-mono font-bold text-emerald-300 flex items-center gap-2">
+              <FlaskConical className="w-4 h-4" />
+              <span>Precision-Ag Literature: Solved vs Open Problems</span>
+            </h3>
+            <div className="space-y-2.5 text-[11px] text-slate-300">
+              <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+                <div className="font-mono font-bold text-slate-100 mb-1">
+                  What Already Exists &amp; Is Solved
+                </div>
+                <ul className="list-disc list-inside space-y-1 text-slate-400">
+                  <li>
+                    <strong>Commercial Closed Ecosystems (DJI Agras T40/T50, XAG):</strong> Single-app multi-drone grid flight, radar terrain following, and prescription raster import.
+                  </li>
+                  <li>
+                    <strong>Open-Source GCS (QGroundControl, Mission Planner + PX4/ArduPilot):</strong> Reliable MAVLink waypoint navigation &amp; convex polygon survey grids.
+                  </li>
+                  <li>
+                    <strong>Classical Geometry:</strong> Boustrophedon sweep for flat convex polygons is solved in linear time.
+                  </li>
+                </ul>
+              </div>
+
+              <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+                <div className="font-mono font-bold text-amber-300 mb-1">
+                  Open Problems &amp; QGC Limitations Addressed Here
+                </div>
+                <ul className="list-disc list-inside space-y-1 text-slate-400">
+                  <li>
+                    <strong>Multi-UAV Swarm Partitioning:</strong> Standard QGC lacks automated collision-free polygon partitioning; we solve this with <strong>Edmonds-Karp Flow Balancing &amp; Min-Cut</strong>.
+                  </li>
+                  <li>
+                    <strong>Coupled Payload Mass + Wind + Terrain Slope:</strong> Standard grid planners assume rigid constant-weight cost; we model liquid tank depletion weight, anisotropic wind drift, and uphill climb energy.
+                  </li>
+                  <li>
+                    <strong>Variable-Rate (VRA) + Tank-Constrained Sorties:</strong> QGC lacks native tank-empty RTL planning &amp; hotspot prioritization; we integrate <strong>0/1 Knapsack DP + MAV_CMD_DO_SET_SERVO</strong> PWM export.
+                  </li>
+                  <li>
+                    <strong>Dock Contention &amp; Mid-Flight Re-Tasking:</strong> Dynamic UAV fault, live NFZ drops, and wind-shift triggers zero-restart re-partitioning.
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

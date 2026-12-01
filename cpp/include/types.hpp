@@ -19,7 +19,9 @@ enum CellType : uint8_t {
   OBSTACLE = 1,
   DOCKING_HUB = 2,
   FLIGHT_TRAIL = 3,
-  TREATED_CROP = 4
+  TREATED_CROP = 4,
+  FALLOW = 5,
+  PRE_TREATED = 6
 };
 
 enum Heading : uint8_t {
@@ -108,7 +110,9 @@ struct EnergyConfig {
   double turnEnergy = 1.5;
   double sprayEnergy = 0.25;
   double hoverEnergy = 0.8;
-  double batteryCapacity = 160.0;
+  double slopeClimbEnergy = 0.9;
+  double payloadWeightFactor = 0.28;
+  double batteryCapacity = 170.0;
   int tankCapacity = 80;
   int rechargeTicks = 3;
   int dockPadCapacity = 1;
@@ -116,19 +120,21 @@ struct EnergyConfig {
 
 enum PlannerAlgo : uint8_t {
   GREEDY_BASELINE = 0,
-  DIJKSTRA_SWEEP = 1,
+  BOUSTROPHEDON_SWEEP = 1,
   ASTAR_BACKTRACK = 2,
   DP_HELD_KARP = 3,
-  PROPOSED_FLOW_STC_V3 = 4
+  PROPOSED_FLOW_STC_V3 = 4,
+  SA_2OPT_VRA = 5
 };
 
 inline const char* algoName(PlannerAlgo a) {
   switch (a) {
     case GREEDY_BASELINE: return "GREEDY_BASELINE";
-    case DIJKSTRA_SWEEP: return "DIJKSTRA_SWEEP";
+    case BOUSTROPHEDON_SWEEP: return "BOUSTROPHEDON_SWEEP";
     case ASTAR_BACKTRACK: return "ASTAR_BACKTRACK";
     case DP_HELD_KARP: return "DP_HELD_KARP";
     case PROPOSED_FLOW_STC_V3: return "PROPOSED_FLOW_STC_V3";
+    case SA_2OPT_VRA: return "SA_2OPT_VRA";
   }
   return "UNKNOWN";
 }
@@ -139,6 +145,7 @@ struct MissionMetrics {
   int coveredCropCells = 0;
   double coveragePercent = 0.0;
   double totalEnergy = 0.0;
+  double sprayEfficiencyPercent = 100.0;
   int totalSteps = 0;
   int totalTurns90 = 0;
   int revisitedSteps = 0;

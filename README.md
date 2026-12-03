@@ -1,4 +1,4 @@
-# 🛰️ Multi-UAV Coverage Path Planning V3 (CS3212 DAA Research Workbench)
+# 🛰️ Energy Aware Multi-UAV Area Coverage and Route Optimization for Agriculture
 
 A dual-runtime (**Native ISO C++14** + **Headless TypeScript / React 19**) simulation and benchmarking engine for **Energy-Aware, Wind-Adaptive, Fault-Tolerant Multi-UAV Precision Agriculture**, built for **CS3212: Design and Analysis of Algorithms (DAA)**.
 

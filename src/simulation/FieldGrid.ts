@@ -46,6 +46,8 @@ export class FieldGrid {
   private readonly obstacleKindData: Uint8Array; // ObstacleKind enum per cell
   private readonly elevationData: Uint8Array;
   private readonly canopyHeightData: Uint8Array; // 0 = ground crop, 1 = mid shrub/sapling (~2m), 2 = mid orchard tree (~3m)
+  private readonly chmMetersData: Float32Array;  // Continuous CHM = DSM - DTM in meters
+  private readonly chmErrorData: Float32Array;   // Signed sensor error (measured - truth) in meters
   private dockHubs: DockingHubConfig[];
 
   constructor(
@@ -57,7 +59,9 @@ export class FieldGrid {
     existingDosageTenths?: Uint8Array,
     existingPreTreatedMask?: Uint8Array,
     existingObstacleKinds?: Uint8Array,
-    existingCanopyHeight?: Uint8Array
+    existingCanopyHeight?: Uint8Array,
+    existingChmMeters?: Float32Array,
+    existingChmError?: Float32Array
   ) {
     this.dockHubs = (existingDocks ?? DOCKING_HUBS).map((h) => ({
       ...h,
@@ -80,6 +84,18 @@ export class FieldGrid {
       this.canopyHeightData = existingCanopyHeight
         ? new Uint8Array(existingCanopyHeight)
         : new Uint8Array(TOTAL_CELLS).fill(0);
+      this.chmMetersData = existingChmMeters
+        ? new Float32Array(existingChmMeters)
+        : new Float32Array(TOTAL_CELLS);
+      if (!existingChmMeters) {
+        for (let i = 0; i < TOTAL_CELLS; i++) {
+          const t = this.canopyHeightData[i];
+          this.chmMetersData[i] = t === 2 ? 2.5 : t === 1 ? 1.75 : this.data[i] === CellType.UNCOV_CROP ? 0.9 : 0;
+        }
+      }
+      this.chmErrorData = existingChmError
+        ? new Float32Array(existingChmError)
+        : new Float32Array(TOTAL_CELLS);
       if (existingDosageTenths) {
         this.dosageTenthsData = new Uint8Array(existingDosageTenths);
       } else {
@@ -113,6 +129,8 @@ export class FieldGrid {
       this.obstacleKindData = new Uint8Array(TOTAL_CELLS);
       this.elevationData = new Uint8Array(TOTAL_CELLS).fill(0);
       this.canopyHeightData = new Uint8Array(TOTAL_CELLS).fill(0);
+      this.chmMetersData = new Float32Array(TOTAL_CELLS);
+      this.chmErrorData = new Float32Array(TOTAL_CELLS);
     }
   }
 
@@ -549,6 +567,29 @@ export class FieldGrid {
   public setCanopyHeightByIndex(index: number, tier: number): void {
     if (index >= 0 && index < this.totalCells) {
       this.canopyHeightData[index] = Math.max(0, Math.min(2, Math.round(tier)));
+      if (this.chmMetersData[index] === 0 && tier > 0) {
+        this.chmMetersData[index] = tier === 2 ? 2.5 : 1.75;
+      }
+    }
+  }
+
+  public getChmMetersByIndex(index: number): number {
+    return this.chmMetersData[index] ?? 0;
+  }
+
+  public setChmMetersByIndex(index: number, meters: number): void {
+    if (index >= 0 && index < this.totalCells) {
+      this.chmMetersData[index] = Math.max(0, meters);
+    }
+  }
+
+  public getChmErrorByIndex(index: number): number {
+    return this.chmErrorData[index] ?? 0;
+  }
+
+  public setChmErrorByIndex(index: number, errMeters: number): void {
+    if (index >= 0 && index < this.totalCells) {
+      this.chmErrorData[index] = errMeters;
     }
   }
 
@@ -581,7 +622,9 @@ export class FieldGrid {
       this.dosageTenthsData,
       this.preTreatedMaskData,
       this.obstacleKindData,
-      this.canopyHeightData
+      this.canopyHeightData,
+      this.chmMetersData,
+      this.chmErrorData
     );
   }
 
@@ -617,6 +660,8 @@ export class FieldGrid {
     this.obstacleKindData.fill(ObstacleKind.NONE);
     this.elevationData.fill(0);
     this.canopyHeightData.fill(0);
+    this.chmMetersData.fill(0);
+    this.chmErrorData.fill(0);
     this.applyDockingHubs();
   }
 

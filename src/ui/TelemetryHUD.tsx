@@ -10,6 +10,7 @@ import {
   UavCommandType,
   WEATHER_PRESETS,
   WindConfig,
+  formatMissionDuration,
 } from '../simulation/plannerTypes';
 import { PlannerRecommendation } from '../simulation/advisorAndExport';
 import { GcsControllerCard } from './GcsControllerCard';
@@ -162,6 +163,18 @@ export const TelemetryHUD: React.FC<TelemetryHUDProps> = ({
             <li key={i}>{r}</li>
           ))}
         </ul>
+
+        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-800/80 text-[10px] font-mono text-slate-400">
+          <span>Best Algo Set:</span>
+          {recommendation.recommendedSet.slice(0, 3).map((algoId, i) => (
+            <span
+              key={algoId}
+              className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-cyan-300"
+            >
+              #{i + 1} {ALGORITHM_CATALOG[algoId].shortName}
+            </span>
+          ))}
+        </div>
       </div>
 
       {/* 2. Agronomic & Flight Mission Metrics */}
@@ -228,10 +241,14 @@ export const TelemetryHUD: React.FC<TelemetryHUDProps> = ({
             <Clock className="w-3 h-3 text-sky-400" />
             <span>Mission Time</span>
           </div>
-          <div className="text-base font-bold font-mono text-sky-300">{currentTick} t</div>
+          <div className="text-base font-bold font-mono text-sky-300">
+            {finalMetrics
+              ? formatMissionDuration(finalMetrics.totalMissionTimeSec)
+              : `${currentTick} t`}
+          </div>
           <div className="text-[10px] font-mono text-slate-500">
             {finalMetrics
-              ? `Rev: ${finalMetrics.revisitPercent.toFixed(1)}% • ${finalMetrics.sortiesCount} sorties`
+              ? `Chg:${formatMissionDuration(finalMetrics.batteryChargeTimeSec)} • Refill:${formatMissionDuration(finalMetrics.tankRefillTimeSec)} • Wait:${formatMissionDuration(finalMetrics.hoverWaitTimeSec)}`
               : `${uavs.length} active UAV(s)`}
           </div>
         </div>
@@ -255,6 +272,17 @@ export const TelemetryHUD: React.FC<TelemetryHUDProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Storm Weather Safety Abort Banner */}
+      {finalMetrics?.weatherAbortTriggered && (
+        <div className="bg-rose-950/50 border border-rose-500/40 rounded-xl px-3 py-2 flex items-center gap-2 text-[11px] font-mono text-rose-200">
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>
+            <strong>Storm Safety RTL Triggered (tick {finalMetrics.weatherAbortTick}):</strong>{' '}
+            Excess wind/storm triggered automated fleet return to dock.
+          </span>
+        </div>
+      )}
 
       {/* 3. Physics Energy Breakdown Bar */}
       <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-3">

@@ -19,10 +19,14 @@ import { compareAlgorithmsOnField } from './planners';
 export interface PlannerRecommendation {
   recommended: PlannerAlgorithm;
   runnerUp: PlannerAlgorithm;
+  fastestTimeAlgo: PlannerAlgorithm;
+  lowestHotspotAlgo: PlannerAlgorithm;
+  recommendedSet: PlannerAlgorithm[];
   fieldClassification: string;
   reasons: string[];
   estimatedSavingsPct: number;
   evaluatedEnergy: number;
+  evaluatedMissionTimeSec: number;
 }
 
 /**
@@ -51,6 +55,15 @@ export function analyzeFieldAndRecommendPlanner(
 
   const best = sorted[0] ?? rows[0];
   const second = sorted[1] ?? best;
+  const fastest = [...nonBaseline].sort(
+    (a, b) => a.metrics.totalMissionTimeSec - b.metrics.totalMissionTimeSec
+  )[0] ?? best;
+  const lowestHotspot = [...nonBaseline].sort(
+    (a, b) => a.metrics.avgHotspotLatency - b.metrics.avgHotspotLatency
+  )[0] ?? best;
+  const recommendedSet = Array.from(
+    new Set<PlannerAlgorithm>([best.algorithm, second.algorithm, fastest.algorithm, lowestHotspot.algorithm])
+  );
 
   const fallowRatio = (stats.fallowCells + stats.preTreatedCells) / stats.totalCells;
   const obstacleRatio = stats.obstacles / stats.totalCells;
@@ -104,10 +117,14 @@ export function analyzeFieldAndRecommendPlanner(
   return {
     recommended: best.algorithm,
     runnerUp: second.algorithm,
+    fastestTimeAlgo: fastest.algorithm,
+    lowestHotspotAlgo: lowestHotspot.algorithm,
+    recommendedSet,
     fieldClassification,
     reasons,
     estimatedSavingsPct: best.energySavingsVsBaselinePercent,
     evaluatedEnergy: best.metrics.totalEnergy,
+    evaluatedMissionTimeSec: best.metrics.totalMissionTimeSec,
   };
 }
 

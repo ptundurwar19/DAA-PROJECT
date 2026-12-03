@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ALGORITHM_CATALOG,
   ALL_ALGORITHMS,
@@ -8,8 +8,9 @@ import {
   PlannerAlgorithm,
   SimulationRunRecord,
   WindConfig,
+  formatMissionDuration,
 } from '../simulation/plannerTypes';
-import { TopologyType } from '../simulation/types';
+import { ChemicalMode, TopologyType } from '../simulation/types';
 import { FieldGrid } from '../simulation/FieldGrid';
 import { compareAlgorithmsOnField } from '../simulation/planners';
 import { generateOpenAcreage } from '../environments/openField';
@@ -17,6 +18,14 @@ import { generateStructuredOrchard } from '../environments/orchardField';
 import { generatePatchyHotspotsField } from '../environments/patchyHotspotField';
 import { generateTerracedMazeField } from '../environments/terracedMazeField';
 import { generateSlopedVraField } from '../environments/slopedVraField';
+import {
+  DatasetDockMode,
+  DatasetSuiteSummary,
+  FARM_DATASET_LIBRARY,
+  FarmDatasetRecord,
+  evaluateDatasetSuite,
+  parseExternalDatasetFile,
+} from '../datasets';
 import { ResultsLedger } from './ResultsLedger';
 import {
   BarChart3,
@@ -26,6 +35,8 @@ import {
   Trophy,
   BookOpen,
   Layers,
+  Database,
+  Upload,
 } from 'lucide-react';
 
 interface BenchmarkLabProps {
@@ -45,6 +56,7 @@ interface BenchmarkLabProps {
   runHistory: SimulationRunRecord[];
   onClearHistory: () => void;
   onExportHistoryCsv: () => void;
+  onLoadDatasetToWorkbench?: (dataset: FarmDatasetRecord, dockMode: DatasetDockMode) => void;
 }
 
 interface MultiFieldRow {
@@ -70,10 +82,51 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
   runHistory,
   onClearHistory,
   onExportHistoryCsv,
+  onLoadDatasetToWorkbench,
 }) => {
-  const [subTab, setSubTab] = useState<'ACTIVE' | 'MATRIX' | 'LEDGER' | 'RESEARCH'>('ACTIVE');
+  const [subTab, setSubTab] = useState<'ACTIVE' | 'DATASETS' | 'MATRIX' | 'LEDGER' | 'RESEARCH'>('ACTIVE');
   const [matrixRows, setMatrixRows] = useState<MultiFieldRow[] | null>(null);
   const [isRunningMatrix, setIsRunningMatrix] = useState(false);
+
+  const [datasetsList, setDatasetsList] = useState<FarmDatasetRecord[]>(() => [
+    ...FARM_DATASET_LIBRARY,
+  ]);
+  const [datasetDockMode, setDatasetDockMode] = useState<DatasetDockMode>('NATIVE');
+  const [datasetChemMode, setDatasetChemMode] = useState<'AUTO' | ChemicalMode>('AUTO');
+  const [datasetSuite, setDatasetSuite] = useState<DatasetSuiteSummary | null>(null);
+  const [isRunningDatasets, setIsRunningDatasets] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleRunDatasetSuite = () => {
+    setIsRunningDatasets(true);
+    window.setTimeout(() => {
+      const res = evaluateDatasetSuite(datasetsList, {
+        fleetSize,
+        dockMode: datasetDockMode,
+        chemicalModeOverride: datasetChemMode === 'AUTO' ? undefined : datasetChemMode,
+        energyConfig,
+        windConfig,
+      });
+      setDatasetSuite(res);
+      setIsRunningDatasets(false);
+    }, 20);
+  };
+
+  const handleDatasetUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseExternalDatasetFile(file.name, text);
+      setDatasetsList((prev) => [parsed, ...prev]);
+      setDatasetSuite(null);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to parse dataset file');
+    }
+    e.target.value = '';
+  };
 
   const handleRunMultiFieldMatrix = () => {
     setIsRunningMatrix(true);
@@ -151,7 +204,8 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
           {(
             [
               { id: 'ACTIVE', label: 'Active Field Bench' },
-              { id: 'MATRIX', label: '5-Field Winner Matrix' },
+              { id: 'DATASETS', label: `Datasets & Algo Set (${datasetsList.length})` },
+              { id: 'MATRIX', label: '5-Field Matrix' },
               { id: 'LEDGER', label: `Run Ledger (${runHistory.length})` },
               { id: 'RESEARCH', label: 'DAA & Research Gaps' },
             ] as const
@@ -254,7 +308,7 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
                     <th className="py-2 px-2 text-right">Rev%</th>
                     <th className="py-2 px-2 text-right">HotLat</th>
                     <th className="py-2 px-2 text-right">SprayEff</th>
-                    <th className="py-2 px-2 text-right">Ticks</th>
+                    <th className="py-2 px-2 text-right">Time (Chg/Ref)</th>
                     <th className="py-2 pl-2 text-right">ms</th>
                   </tr>
                 </thead>
@@ -292,7 +346,12 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
                         <td className="py-2 px-2 text-right">{row.metrics.revisitPercent.toFixed(1)}%</td>
                         <td className="py-2 px-2 text-right">{row.metrics.avgHotspotLatency.toFixed(0)}t</td>
                         <td className="py-2 px-2 text-right">{row.metrics.sprayEfficiencyPercent.toFixed(1)}%</td>
-                        <td className="py-2 px-2 text-right text-cyan-300">{row.metrics.makespanTicks}</td>
+                        <td className="py-2 px-2 text-right text-cyan-300">
+                          {formatMissionDuration(row.metrics.totalMissionTimeSec)}
+                          <span className="text-[10px] text-slate-500 ml-1">
+                            ({Math.round(row.metrics.batteryChargeTimeSec)}s/{Math.round(row.metrics.tankRefillTimeSec)}s)
+                          </span>
+                        </td>
                         <td className="py-2 pl-2 text-right">{row.metrics.computeTimeMs.toFixed(1)}</td>
                       </tr>
                     );
@@ -304,6 +363,198 @@ export const BenchmarkLab: React.FC<BenchmarkLabProps> = ({
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-5 text-center text-xs font-mono text-slate-400">
               Click <strong className="text-cyan-300">Run TS Benchmark</strong> (supports all custom Field Designer edits) or{' '}
               <strong className="text-emerald-300">Run C++14 Engine</strong> to evaluate all selected paradigms on the active field.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Subtab 1b: Multi-Farm Dataset Suite & Best Algorithm Portfolio */}
+      {subTab === 'DATASETS' && (
+        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-mono font-semibold text-slate-200 flex items-center gap-2">
+                <Database className="w-4 h-4 text-emerald-400" />
+                <span>Multi-Farm Dataset Suite &amp; Best Algorithm Set Finder</span>
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                Tests all 6 DAA solvers across {datasetsList.length} farm datasets (with DSM-DTM CHM heights, realistic charge/refill times &amp; 1-Dock contention) to find the optimal set of algorithms.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,.csv,.asc,.txt"
+                onChange={handleDatasetUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 rounded-lg"
+                title="Import external .json, .csv, or ESRI .asc farm dataset"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Import CSV/ASC/JSON</span>
+              </button>
+
+              <select
+                value={datasetDockMode}
+                onChange={(e) => setDatasetDockMode(e.target.value as DatasetDockMode)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200"
+              >
+                <option value="NATIVE">Dock: Dataset Native</option>
+                <option value="SINGLE_DOCK">Dock: Force 1-Dock Multi-UAV</option>
+                <option value="CORNERS">Dock: Force 4-Dock Corners</option>
+              </select>
+
+              <select
+                value={datasetChemMode}
+                onChange={(e) => setDatasetChemMode(e.target.value as 'AUTO' | ChemicalMode)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-200"
+              >
+                <option value="AUTO">Target: Farm Native</option>
+                <option value="FERTILIZER">All: Fertilizer</option>
+                <option value="PESTICIDE">All: Pesticide</option>
+                <option value="WEEDICIDE">All: Weedicide</option>
+              </select>
+
+              <button
+                type="button"
+                disabled={isRunningDatasets}
+                onClick={handleRunDatasetSuite}
+                className="px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 rounded-lg font-semibold"
+              >
+                {isRunningDatasets ? 'Evaluating Farms...' : `Run ${datasetsList.length}-Farm Suite`}
+              </button>
+            </div>
+          </div>
+
+          {importError && (
+            <div className="text-[11px] font-mono text-red-300 bg-red-950/30 border border-red-500/40 rounded-lg px-3 py-1.5">
+              Import error: {importError}
+            </div>
+          )}
+
+          {/* Dataset Registry Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[10px] font-mono">
+            {datasetsList.map((ds) => (
+              <div
+                key={ds.id}
+                className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5 flex flex-col justify-between gap-1.5"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-bold text-slate-100 truncate" title={ds.name}>
+                      {ds.name}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-cyan-300 shrink-0">
+                      {ds.recommendedChemicalMode.slice(0, 4)}
+                    </span>
+                  </div>
+                  <div className="text-slate-400 mt-0.5 truncate">{ds.cropType} • {ds.region}</div>
+                  <div className="text-slate-500 mt-0.5 line-clamp-2">{ds.sourceReference}</div>
+                </div>
+                {onLoadDatasetToWorkbench && (
+                  <button
+                    type="button"
+                    onClick={() => onLoadDatasetToWorkbench(ds, datasetDockMode)}
+                    className="w-full py-1 rounded bg-slate-900 hover:bg-cyan-500/20 text-cyan-300 border border-slate-800 hover:border-cyan-500/40 font-semibold transition-colors"
+                  >
+                    Load Farm to Canvas
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {/* Optimal Algorithm Set (k=1..4) Cards */}
+          {datasetSuite && (
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px] font-mono">
+                {datasetSuite.portfolios.map((p) => (
+                  <div
+                    key={p.k}
+                    className={`rounded-lg p-3 border flex flex-col gap-1.5 ${
+                      p.k === 3
+                        ? 'bg-emerald-950/25 border-emerald-500/50'
+                        : 'bg-slate-950/80 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-white">
+                        Best Set of {p.k} Algo{p.k > 1 ? 's' : ''}
+                      </span>
+                      <span className="text-emerald-300 font-bold">
+                        {p.oracleCapturePct.toFixed(1)}% Opt
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-cyan-300 font-semibold">
+                      {p.algorithms.map((a) => ALGORITHM_CATALOG[a].shortName).join(' + ')}
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      Mean Regret: <strong className="text-slate-200">{p.meanRegretPct.toFixed(2)}%</strong> • Max:{' '}
+                      <strong className="text-amber-300">{p.maxRegretPct.toFixed(2)}%</strong>
+                    </div>
+                    <div className="text-[10px] text-emerald-400">
+                      Avg Saved vs Greedy: +{p.avgSavingsVsGreedyPct.toFixed(1)}%
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs font-mono">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400">
+                      <th className="py-2 pr-3">Farm Dataset</th>
+                      <th className="py-2 px-2">Mode / Dock</th>
+                      <th className="py-2 px-2 text-right">Avg CHM</th>
+                      {ALL_ALGORITHMS.map((a) => (
+                        <th key={a} className="py-2 px-2 text-right">
+                          {ALGORITHM_CATALOG[a].shortName}
+                        </th>
+                      ))}
+                      <th className="py-2 pl-3 text-right">Best Algo &amp; Time</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {datasetSuite.evaluations.map((ev) => (
+                      <tr key={ev.datasetId} className="border-b border-slate-800/60 text-slate-300">
+                        <td className="py-2 pr-3 font-semibold text-white">{ev.datasetName}</td>
+                        <td className="py-2 px-2 text-[10px] text-slate-400">
+                          {ev.chemicalMode.slice(0, 4)} • {ev.dockModeUsed === 'SINGLE_DOCK' ? '1-Dock' : '4-Dock'}
+                        </td>
+                        <td className="py-2 px-2 text-right text-sky-300">
+                          {ev.avgChmMeters.toFixed(2)}m
+                        </td>
+                        {ALL_ALGORITHMS.map((a) => {
+                          const r = ev.rows.find((row) => row.algorithm === a);
+                          const isWin = a === ev.winnerByEnergy;
+                          return (
+                            <td
+                              key={a}
+                              className={`py-2 px-2 text-right ${
+                                isWin ? 'text-emerald-300 font-bold bg-emerald-950/30' : 'text-slate-400'
+                              }`}
+                            >
+                              {r ? r.metrics.totalEnergy.toFixed(0) : '—'}
+                            </td>
+                          );
+                        })}
+                        <td className="py-2 pl-3 text-right">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                            <Trophy className="w-3 h-3" />
+                            {ALGORITHM_CATALOG[ev.winnerByEnergy].shortName} (+{ev.bestSavingsVsGreedyPct.toFixed(1)}%) • {formatMissionDuration(ev.bestTimeSec)}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

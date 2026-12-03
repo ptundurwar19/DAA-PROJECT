@@ -13,10 +13,13 @@ import { FieldGrid } from '../simulation/FieldGrid';
 import { compareAlgorithmsOnField } from '../simulation/planners';
 import {
   ALL_ALGORITHMS,
+  ALGORITHM_CATALOG,
   DEFAULT_ENERGY_CONFIG,
   DEFAULT_WIND_CONFIG,
   PlannerAlgorithm,
+  formatMissionDuration,
 } from '../simulation/plannerTypes';
+import { FARM_DATASET_LIBRARY, evaluateDatasetSuite } from '../datasets';
 
 interface AggStats {
   runs: number;
@@ -33,7 +36,38 @@ interface AggStats {
 
 const algos: PlannerAlgorithm[] = [...ALL_ALGORITHMS];
 const csvMode = process.argv.includes('--csv');
+const datasetsMode = process.argv.includes('--datasets');
 const seeds = Array.from({ length: 15 }, (_, i) => i + 1);
+
+if (datasetsMode) {
+  console.log('======================================================================');
+  console.log('CS3212 DAA - 8-Farm Dataset Suite & Optimal Algorithm Portfolio Finder');
+  console.log('======================================================================');
+  const suite = evaluateDatasetSuite(FARM_DATASET_LIBRARY, {
+    fleetSize: 4,
+    dockMode: 'NATIVE',
+    energyConfig: DEFAULT_ENERGY_CONFIG,
+    windConfig: DEFAULT_WIND_CONFIG,
+  });
+
+  for (const ev of suite.evaluations) {
+    console.log(
+      `\n[${ev.datasetId}] ${ev.datasetName} (${ev.chemicalMode}, ${ev.dockModeUsed}, CHM avg ${ev.avgChmMeters.toFixed(2)}m)`
+    );
+    console.log(
+      `  Winner(Energy): ${ALGORITHM_CATALOG[ev.winnerByEnergy].shortName} (${ev.bestEnergy.toFixed(1)} E, +${ev.bestSavingsVsGreedyPct.toFixed(1)}% vs Greedy) | Fastest: ${ALGORITHM_CATALOG[ev.winnerByTime].shortName} (${formatMissionDuration(ev.bestTimeSec)})`
+    );
+  }
+
+  console.log('\n--- Optimal Algorithm Sets (Minimum Energy Regret Across All 8 Farms) ---');
+  for (const p of suite.portfolios) {
+    const names = p.algorithms.map((a) => ALGORITHM_CATALOG[a].shortName).join(' + ');
+    console.log(
+      `  k=${p.k}: [${names}] | Oracle Capture: ${p.oracleCapturePct.toFixed(2)}% | Mean Regret: ${p.meanRegretPct.toFixed(2)}% | Max Regret: ${p.maxRegretPct.toFixed(2)}% | Avg Saved vs Greedy: +${p.avgSavingsVsGreedyPct.toFixed(1)}%`
+    );
+  }
+  process.exit(0);
+}
 
 if (csvMode) {
   console.log(

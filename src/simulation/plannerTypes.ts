@@ -241,6 +241,8 @@ export interface WindConfig {
   shiftAtTick?: number;
   shiftedDirection?: Heading;
   shiftedStrength?: number;
+  /** Optional safety abort RTL when storm wind >= 0.45 */
+  abortOnStorm?: boolean;
 }
 
 export const DEFAULT_WIND_CONFIG: WindConfig = {
@@ -264,6 +266,15 @@ export function windMoveMultiplier(moveHeading: Heading, wind: WindConfig): numb
   return (1.0 + 0.1 * wind.windStrength) * weatherDrag; // Crosswind
 }
 
+export type BatteryChargeMode = 'FAST_CHARGE' | 'SWAP';
+export type DockServiceSequence = 'PARALLEL' | 'SEQUENTIAL';
+export type DockServicePhase =
+  | 'NONE'
+  | 'WAITING_PAD'
+  | 'CHARGING_BATTERY'
+  | 'REFILLING_TANK'
+  | 'TURNAROUND';
+
 export interface EnergyConfig {
   moveEnergy: number;
   turnEnergy: number;
@@ -276,6 +287,13 @@ export interface EnergyConfig {
   rechargeTicks: number;
   dockPadCapacity: number;
   cellSizeMeters: number;
+  secondsPerTick?: number;
+  batteryChargeMode?: BatteryChargeMode;
+  batteryChargeRatePerTick?: number;
+  batterySwapTicks?: number;
+  tankRefillRatePerTick?: number;
+  hosePrimeTicks?: number;
+  dockServiceSequence?: DockServiceSequence;
 }
 
 export const DEFAULT_ENERGY_CONFIG: EnergyConfig = {
@@ -287,10 +305,75 @@ export const DEFAULT_ENERGY_CONFIG: EnergyConfig = {
   payloadWeightFactor: 0.28,
   batteryCapacity: 170,
   tankCapacity: 80,
-  rechargeTicks: 3,
+  rechargeTicks: 14,
   dockPadCapacity: 1,
   cellSizeMeters: 5,
+  secondsPerTick: 2.0,
+  batteryChargeMode: 'FAST_CHARGE',
+  batteryChargeRatePerTick: 14,
+  batterySwapTicks: 6,
+  tankRefillRatePerTick: 8,
+  hosePrimeTicks: 2,
+  dockServiceSequence: 'PARALLEL',
 };
+
+export interface DockServiceBreakdown {
+  batteryTicks: number;
+  refillTicks: number;
+  primeTicks: number;
+  totalServiceTicks: number;
+}
+
+export function computeDockServiceBreakdown(
+  batteryUsed: number,
+  tankUsed: number,
+  energyConfig: EnergyConfig
+): DockServiceBreakdown {
+  const mode = energyConfig.batteryChargeMode ?? 'FAST_CHARGE';
+  const chargeRate = Math.max(1, energyConfig.batteryChargeRatePerTick ?? 14);
+  const swapTicks = Math.max(1, energyConfig.batterySwapTicks ?? 6);
+  const refillRate = Math.max(1, energyConfig.tankRefillRatePerTick ?? 8);
+  const primeTicks = Math.max(0, energyConfig.hosePrimeTicks ?? 2);
+  const seq = energyConfig.dockServiceSequence ?? 'PARALLEL';
+
+  const batteryTicks =
+    batteryUsed <= 0.05
+      ? 0
+      : mode === 'SWAP'
+      ? swapTicks
+      : Math.max(1, Math.ceil(batteryUsed / chargeRate));
+  const refillTicks =
+    tankUsed <= 0.05 ? 0 : Math.max(1, Math.ceil(tankUsed / refillRate));
+  const activePrime = batteryTicks > 0 || refillTicks > 0 ? primeTicks : 0;
+  const coreTicks =
+    seq === 'SEQUENTIAL'
+      ? batteryTicks + refillTicks
+      : Math.max(batteryTicks, refillTicks);
+  const totalServiceTicks = Math.max(1, coreTicks + activePrime);
+
+  return {
+    batteryTicks,
+    refillTicks,
+    primeTicks: activePrime,
+    totalServiceTicks,
+  };
+}
+
+export function computeExpectedDockServiceTicks(energyConfig: EnergyConfig): number {
+  return computeDockServiceBreakdown(
+    energyConfig.batteryCapacity * 0.78,
+    energyConfig.tankCapacity * 0.85,
+    energyConfig
+  ).totalServiceTicks;
+}
+
+export function formatMissionDuration(seconds: number): string {
+  const safe = Math.max(0, Math.round(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins === 0) return `${secs}s`;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
 
 export function computeStepEnergyBreakdown(
   fromElev: number,
@@ -370,6 +453,10 @@ export interface UAVSnapshot {
   tank: number;
   maxTank: number;
   status: UAVStatus;
+  dockServicePhase: DockServicePhase;
+  rechargeTicksLeft: number;
+  batteryServiceTicks: number;
+  tankRefillTicks: number;
   stepsTaken: number;
   turns90: number;
   cellsSprayed: number;
@@ -418,9 +505,18 @@ export interface MissionMetrics {
   avgHotspotLatency: number;
   sortiesCount: number;
   makespanTicks: number;
+  flightTimeSec: number;
+  batteryChargeTimeSec: number;
+  tankRefillTimeSec: number;
+  hoverWaitTimeSec: number;
+  totalMissionTimeSec: number;
+  totalChargeTicks: number;
+  totalRefillTicks: number;
   conflictsResolved: number;
   computeTimeMs: number;
   isComplete: boolean;
+  weatherAbortTriggered?: boolean;
+  weatherAbortTick?: number;
 }
 
 export interface MissionResult {

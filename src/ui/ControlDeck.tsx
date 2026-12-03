@@ -4,6 +4,8 @@ import { GpsExportOptions } from '../simulation/advisorAndExport';
 import {
   ALGORITHM_CATALOG,
   ALL_ALGORITHMS,
+  BatteryChargeMode,
+  DockServiceSequence,
   FleetSize,
   Heading,
   PlannerAlgorithm,
@@ -78,6 +80,16 @@ interface ControlDeckProps {
   setSlopeClimbEnergy: (val: number) => void;
   payloadWeightFactor: number;
   setPayloadWeightFactor: (val: number) => void;
+  dockPadCapacity: number;
+  setDockPadCapacity: (val: number) => void;
+  batteryChargeMode: BatteryChargeMode;
+  setBatteryChargeMode: (m: BatteryChargeMode) => void;
+  dockServiceSequence: DockServiceSequence;
+  setDockServiceSequence: (s: DockServiceSequence) => void;
+  batteryChargeRate: number;
+  setBatteryChargeRate: (val: number) => void;
+  tankRefillRate: number;
+  setTankRefillRate: (val: number) => void;
 }
 
 const TOPOLOGY_OPTIONS: { id: Exclude<TopologyType, 'CUSTOM_FIELD'>; label: string; icon: React.ReactNode }[] = [
@@ -134,6 +146,16 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
   setSlopeClimbEnergy,
   payloadWeightFactor,
   setPayloadWeightFactor,
+  dockPadCapacity,
+  setDockPadCapacity,
+  batteryChargeMode,
+  setBatteryChargeMode,
+  dockServiceSequence,
+  setDockServiceSequence,
+  batteryChargeRate,
+  setBatteryChargeRate,
+  tankRefillRate,
+  setTankRefillRate,
 }) => {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [seedInput, setSeedInput] = useState(String(seed));
@@ -436,7 +458,9 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
           )}
           {singleDockEnabled && (
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-              {isSingleTab ? 'Single UAV @ Dock A' : 'All UAVs Launch Dock A (1-Dock Farm)'}
+              {isSingleTab
+                ? 'Single UAV @ Dock A'
+                : `1-Dock Multi-UAV (${dockPadCapacity} Pad${dockPadCapacity > 1 ? 's' : ''} • ${dockServiceSequence === 'PARALLEL' ? 'Parallel' : 'Seq'} Charge+Refill)`}
             </span>
           )}
         </div>
@@ -654,6 +678,95 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
               onChange={(e) => setPayloadWeightFactor(parseFloat(e.target.value))}
               className="w-full accent-sky-500"
             />
+          </div>
+
+          <div>
+            <div className="flex justify-between mb-1">
+              <span>Battery Charge Rate ({batteryChargeMode === 'SWAP' ? 'Hot-Swap 6t' : 'Fast Charge'}):</span>
+              <span className="text-emerald-400">{batteryChargeRate} E/tick</span>
+            </div>
+            <input
+              type="range"
+              min={6}
+              max={30}
+              step={2}
+              disabled={batteryChargeMode === 'SWAP'}
+              value={batteryChargeRate}
+              onChange={(e) => setBatteryChargeRate(parseInt(e.target.value, 10))}
+              className="w-full accent-emerald-500 disabled:opacity-40"
+            />
+          </div>
+
+          <div>
+            <div className="flex justify-between mb-1">
+              <span>Tank Refill Pump Rate:</span>
+              <span className="text-cyan-400">{tankRefillRate} L/tick (+2t prime)</span>
+            </div>
+            <input
+              type="range"
+              min={4}
+              max={20}
+              step={2}
+              value={tankRefillRate}
+              onChange={(e) => setTankRefillRate(parseInt(e.target.value, 10))}
+              className="w-full accent-cyan-500"
+            />
+          </div>
+
+          <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Dock Pads:</span>
+              {[1, 2].map((cap) => (
+                <button
+                  key={cap}
+                  type="button"
+                  onClick={() => setDockPadCapacity(cap)}
+                  className={`px-2 py-0.5 rounded border ${
+                    dockPadCapacity === cap
+                      ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40 font-bold'
+                      : 'bg-slate-950 text-slate-400 border-slate-800'
+                  }`}
+                >
+                  {cap} Pad{cap > 1 ? 's' : ''}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Battery:</span>
+              {(['FAST_CHARGE', 'SWAP'] as BatteryChargeMode[]).map((bm) => (
+                <button
+                  key={bm}
+                  type="button"
+                  onClick={() => setBatteryChargeMode(bm)}
+                  className={`px-2 py-0.5 rounded border ${
+                    batteryChargeMode === bm
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 font-bold'
+                      : 'bg-slate-950 text-slate-400 border-slate-800'
+                  }`}
+                >
+                  {bm === 'FAST_CHARGE' ? 'Fast Charge' : 'Hot-Swap (12s)'}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Dock Service:</span>
+              {(['PARALLEL', 'SEQUENTIAL'] as DockServiceSequence[]).map((seq) => (
+                <button
+                  key={seq}
+                  type="button"
+                  onClick={() => setDockServiceSequence(seq)}
+                  className={`px-2 py-0.5 rounded border ${
+                    dockServiceSequence === seq
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 font-bold'
+                      : 'bg-slate-950 text-slate-400 border-slate-800'
+                  }`}
+                >
+                  {seq === 'PARALLEL' ? 'Parallel (Auto)' : 'Sequential'}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Field Scale & GPS Map Anchor */}

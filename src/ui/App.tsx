@@ -12,17 +12,22 @@ import {
   getDockPresetHubs,
   ChemicalMode,
   ExclusionPolicy,
+  GrowthStage,
   ScoutProfile,
   FieldScoutMap,
+  TopDownSensorConfig,
 } from '../simulation/types';
+import { DEFAULT_TOP_DOWN_SENSOR_CONFIG } from '../simulation/canopyHeight';
 import { validateFieldConnectivity } from '../simulation/connectivity';
 import { optimizeDockLocationsKMedian } from '../simulation/maxFlow';
 import {
   ALL_ALGORITHMS,
   AppTopTab,
+  BatteryChargeMode,
   BenchmarkComparisonRow,
   DEFAULT_ENERGY_CONFIG,
   DEFAULT_WIND_CONFIG,
+  DockServiceSequence,
   EnergyConfig,
   FleetSize,
   MissionResult,
@@ -34,6 +39,21 @@ import {
   WindConfig,
 } from '../simulation/plannerTypes';
 import { compareAlgorithmsOnField, runCoverageMission } from '../simulation/planners';
+import { AutonomousScoutResult, runAutonomousScoutSurvey } from '../simulation/autonomousScout';
+import {
+  DroneIoLogEntry,
+  DroneRawTelemetrySample,
+  buildSprayDispatchBundle,
+  exportAutonomousScanCommand,
+  exportSampleDroneTelemetryJson,
+  parseIncomingDroneTelemetry,
+  processIncomingDroneTelemetry,
+} from '../simulation/droneIoBridge';
+import {
+  DatasetDockMode,
+  FarmDatasetRecord,
+  buildFieldGridAndScoutFromDataset,
+} from '../datasets';
 import {
   DEFAULT_GPS_EXPORT_OPTIONS,
   GpsExportOptions,
@@ -62,6 +82,7 @@ import {
   ToolMode,
 } from './FieldDesignerBar';
 import { AgronomyScoutPanel } from './AgronomyScoutPanel';
+import { CanopyTransectProfile } from './CanopyTransectProfile';
 import { BenchmarkLab } from './BenchmarkLab';
 import { PlaybackTimeline, TimelineEventMarker } from './PlaybackTimeline';
 import {
@@ -112,6 +133,26 @@ export const App: React.FC = () => {
   const [chemicalMode, setChemicalMode] = useState<ChemicalMode>('FERTILIZER');
   const [exclusionPolicy, setExclusionPolicy] = useState<ExclusionPolicy>('STRICT_OBSTACLE');
   const [scoutScanVersion, setScoutScanVersion] = useState<number>(0);
+  const [sameDroneMode, setSameDroneMode] = useState<boolean>(true);
+  const [collaborativeScout, setCollaborativeScout] = useState<boolean>(false);
+  const [sensorConfig, setSensorConfig] = useState<TopDownSensorConfig>(
+    DEFAULT_TOP_DOWN_SENSOR_CONFIG
+  );
+  const [growthStage, setGrowthStage] = useState<GrowthStage>('DAY_60_MID_CANOPY');
+  const [driftBufferEnabled, setDriftBufferEnabled] = useState<boolean>(false);
+  const [abortOnStorm, setAbortOnStorm] = useState<boolean>(false);
+  const [showTransect, setShowTransect] = useState<boolean>(false);
+  const [transectRowY, setTransectRowY] = useState<number>(15);
+  const [isSurveying, setIsSurveying] = useState<boolean>(false);
+  const [surveyFrameIdx, setSurveyFrameIdx] = useState<number>(0);
+  const [scoutSurveyResult, setScoutSurveyResult] = useState<AutonomousScoutResult | null>(null);
+  const surveyTimerRef = useRef<number | null>(null);
+  // Hardware Drone I/O Bridge state
+  const [droneEndpointUrl, setDroneEndpointUrl] = useState<string>('http://localhost:8000/api/drone');
+  const [droneIoLogs, setDroneIoLogs] = useState<DroneIoLogEntry[]>([]);
+  const [ingestedSamples, setIngestedSamples] = useState<DroneRawTelemetrySample[] | null>(null);
+  const [customIngestedScoutMap, setCustomIngestedScoutMap] = useState<FieldScoutMap | null>(null);
+  const [processedIoAlgo, setProcessedIoAlgo] = useState<PlannerAlgorithm | null>(null);
 
   const [algorithm, setAlgorithm] = useState<PlannerAlgorithm>('PROPOSED_FLOW_STC_V3');
   const [selectedRaceAlgos, setSelectedRaceAlgos] = useState<PlannerAlgorithm[]>([
@@ -131,6 +172,21 @@ export const App: React.FC = () => {
   );
   const [payloadWeightFactor, setPayloadWeightFactor] = useState<number>(
     DEFAULT_ENERGY_CONFIG.payloadWeightFactor
+  );
+  const [dockPadCapacity, setDockPadCapacity] = useState<number>(
+    DEFAULT_ENERGY_CONFIG.dockPadCapacity
+  );
+  const [batteryChargeMode, setBatteryChargeMode] = useState<BatteryChargeMode>(
+    DEFAULT_ENERGY_CONFIG.batteryChargeMode ?? 'FAST_CHARGE'
+  );
+  const [dockServiceSequence, setDockServiceSequence] = useState<DockServiceSequence>(
+    DEFAULT_ENERGY_CONFIG.dockServiceSequence ?? 'PARALLEL'
+  );
+  const [batteryChargeRate, setBatteryChargeRate] = useState<number>(
+    DEFAULT_ENERGY_CONFIG.batteryChargeRatePerTick ?? 14
+  );
+  const [tankRefillRate, setTankRefillRate] = useState<number>(
+    DEFAULT_ENERGY_CONFIG.tankRefillRatePerTick ?? 8
   );
 
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -241,12 +297,27 @@ export const App: React.FC = () => {
         operationalGrid: rawBaseGrid.withFlightRule(obstacleFlightRule),
       };
     }
-    const scoutMap = generateMockScoutMap(rawBaseGrid, seed + scoutScanVersion * 131, scoutProfile);
+    const scoutMap =
+      customIngestedScoutMap ??
+      generateMockScoutMap(
+        rawBaseGrid,
+        seed + scoutScanVersion * 131,
+        scoutProfile,
+        sensorConfig,
+        growthStage
+      );
     const compiled = compileScoutMapToFieldGrid(
       rawBaseGrid,
       scoutMap,
       chemicalMode,
-      exclusionPolicy
+      exclusionPolicy,
+      driftBufferEnabled
+        ? {
+            enabled: true,
+            windDirection: windConfig.windDirection,
+            windStrength: windConfig.windStrength,
+          }
+        : undefined
     );
     return {
       activeScoutMap: scoutMap,
@@ -260,9 +331,15 @@ export const App: React.FC = () => {
     seed,
     scoutScanVersion,
     scoutProfile,
+    sensorConfig,
+    growthStage,
     chemicalMode,
     exclusionPolicy,
+    driftBufferEnabled,
+    windConfig.windDirection,
+    windConfig.windStrength,
     obstacleFlightRule,
+    customIngestedScoutMap,
   ]);
 
   useEffect(() => {
@@ -283,9 +360,25 @@ export const App: React.FC = () => {
       tankCapacity,
       slopeClimbEnergy,
       payloadWeightFactor,
+      dockPadCapacity,
+      batteryChargeMode,
+      dockServiceSequence,
+      batteryChargeRatePerTick: batteryChargeRate,
+      tankRefillRatePerTick: tankRefillRate,
       cellSizeMeters: gpsOptions.cellSizeMeters,
     }),
-    [batteryCapacity, tankCapacity, slopeClimbEnergy, payloadWeightFactor, gpsOptions.cellSizeMeters]
+    [
+      batteryCapacity,
+      tankCapacity,
+      slopeClimbEnergy,
+      payloadWeightFactor,
+      dockPadCapacity,
+      batteryChargeMode,
+      dockServiceSequence,
+      batteryChargeRate,
+      tankRefillRate,
+      gpsOptions.cellSizeMeters,
+    ]
   );
 
   const connectivity: ConnectivityValidationResult = useMemo(
@@ -293,21 +386,26 @@ export const App: React.FC = () => {
     [operationalGrid]
   );
 
+  const effectiveWindConfig: WindConfig = useMemo(
+    () => ({ ...windConfig, abortOnStorm }),
+    [windConfig, abortOnStorm]
+  );
+
   const recommendation = useMemo(
     () =>
       analyzeFieldAndRecommendPlanner(
         operationalGrid,
         energyConfig,
-        windConfig,
+        effectiveWindConfig,
         effectiveFleetSize,
         dockAssignments
       ),
-    [operationalGrid, energyConfig, windConfig, effectiveFleetSize, dockAssignments]
+    [operationalGrid, energyConfig, effectiveWindConfig, effectiveFleetSize, dockAssignments]
   );
 
   useEffect(() => {
     setComparisonRows(null);
-  }, [operationalGrid, energyConfig, windConfig, effectiveFleetSize, dockAssignments]);
+  }, [operationalGrid, energyConfig, effectiveWindConfig, effectiveFleetSize, dockAssignments]);
 
   const fleetMission: MissionResult = useMemo(() => {
     return runCoverageMission(operationalGrid, {
@@ -315,7 +413,7 @@ export const App: React.FC = () => {
       fleetSize: effectiveFleetSize,
       dockAssignments,
       energyConfig,
-      windConfig,
+      windConfig: effectiveWindConfig,
       recordFrames: true,
       faultAtTick: faultInjected && effectiveFleetSize > 1 ? 60 : undefined,
       faultUavId: 1,
@@ -328,7 +426,7 @@ export const App: React.FC = () => {
     effectiveFleetSize,
     dockAssignments,
     energyConfig,
-    windConfig,
+    effectiveWindConfig,
     faultInjected,
     dynamicNfz,
     uavCommands,
@@ -1047,6 +1145,255 @@ export const App: React.FC = () => {
     downloadFile('uav_v5_simulation_ledger.csv', header + body, 'text/csv;charset=utf-8;');
   };
 
+  useEffect(() => {
+    return () => {
+      if (surveyTimerRef.current !== null) {
+        window.clearInterval(surveyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const appendIoLog = (entry: Omit<DroneIoLogEntry, 'timestampIso'>) => {
+    setDroneIoLogs((prev) => [{ timestampIso: new Date().toISOString(), ...entry }, ...prev.slice(0, 19)]);
+  };
+
+  const tryHttpDispatch = async (stage: DroneIoLogEntry['stage'], payload: unknown, fallbackLabel: string) => {
+    try {
+      const resp = await fetch(droneEndpointUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        appendIoLog({ stage, status: 'OK', summary: `POST ${resp.status} to ${droneEndpointUrl}` });
+        return;
+      }
+      appendIoLog({ stage, status: 'STAGED_OFFLINE', summary: `${fallbackLabel} (HTTP ${resp.status})` });
+    } catch {
+      appendIoLog({ stage, status: 'STAGED_OFFLINE', summary: `${fallbackLabel} (endpoint offline; staged locally)` });
+    }
+  };
+
+  const handleExportScanCommand = (dispatchHttp: boolean) => {
+    const scanCmd = exportAutonomousScanCommand(rawBaseGrid, 2, sensorConfig.surveyAltMeters, gpsOptions);
+    if (dispatchHttp) {
+      void tryHttpDispatch(
+        'SCAN_CMD_OUT',
+        { command: 'START_SURVEY_SCAN', ...scanCmd },
+        `Survey ${scanCmd.waypointCount} WPs`
+      );
+    } else {
+      downloadFile(`drone_scan_survey_${topology}.plan`, scanCmd.qgcPlanJson, 'application/json');
+      appendIoLog({
+        stage: 'SCAN_CMD_OUT',
+        status: 'OK',
+        summary: `Exported QGC scan mission (${scanCmd.waypointCount} survey WPs @ ${sensorConfig.surveyAltMeters}m)`,
+      });
+    }
+  };
+
+  const handleDownloadSampleTelemetry = () => {
+    const sampleMap =
+      activeScoutMap ??
+      generateMockScoutMap(rawBaseGrid, seed + scoutScanVersion * 131, scoutProfile, sensorConfig, growthStage);
+    const json = exportSampleDroneTelemetryJson(sampleMap, gpsOptions);
+    downloadFile(`sample_drone_telemetry_${topology}.json`, json, 'application/json');
+    appendIoLog({
+      stage: 'TELEMETRY_IN',
+      status: 'OK',
+      summary: `Generated sample GPS/DTM/DSM/NDVI telemetry (1,600 pts)`,
+    });
+  };
+
+  const handleImportTelemetryText = (text: string) => {
+    try {
+      const parsed = parseIncomingDroneTelemetry(text);
+      setIngestedSamples(parsed);
+      appendIoLog({
+        stage: 'TELEMETRY_IN',
+        status: 'OK',
+        summary: `Ingested ${parsed.length} raw drone telemetry samples`,
+      });
+    } catch (err) {
+      appendIoLog({
+        stage: 'TELEMETRY_IN',
+        status: 'ERROR',
+        summary: err instanceof Error ? err.message : 'Invalid telemetry payload',
+      });
+    }
+  };
+
+  const handleProcessTelemetryToMap = () => {
+    const samplesToProcess =
+      ingestedSamples ??
+      parseIncomingDroneTelemetry(
+        exportSampleDroneTelemetryJson(
+          activeScoutMap ??
+            generateMockScoutMap(rawBaseGrid, seed + scoutScanVersion * 131, scoutProfile, sensorConfig, growthStage),
+          gpsOptions
+        )
+      );
+    if (!ingestedSamples) setIngestedSamples(samplesToProcess);
+    const processed = processIncomingDroneTelemetry(rawBaseGrid, samplesToProcess, {
+      chemicalMode,
+      exclusionPolicy,
+      obstacleFlightRule,
+      sensorConfig,
+      gpsOptions,
+      energyConfig,
+      windConfig: effectiveWindConfig,
+      fleetSize: effectiveFleetSize,
+      dockAssignments,
+      driftBufferEnabled,
+    });
+    setCustomIngestedScoutMap(processed.scoutMap);
+    setScoutEnabled(true);
+    setAlgorithm(processed.recommendation.recommended);
+    setProcessedIoAlgo(processed.recommendation.recommended);
+    setFrameIndex(0);
+    setIsPlaying(false);
+    appendIoLog({
+      stage: 'MAP_PROCESSED',
+      status: 'OK',
+      summary: `Mapped ${processed.ingestedSamplesCount} pts → ${processed.compileSummary.targetSprayCells} targets → Best: ${processed.recommendation.recommended}`,
+    });
+  };
+
+  const handleSendSprayCommand = (dispatchHttp: boolean) => {
+    const bundle = buildSprayDispatchBundle(operationalGrid, fleetMission, gpsOptions);
+    if (dispatchHttp) {
+      void tryHttpDispatch(
+        'SPRAY_CMD_OUT',
+        bundle,
+        `Dispatched ${bundle.uavMissions.length} UAV mission(s) (${bundle.algorithm})`
+      );
+    } else {
+      downloadFile(
+        `spray_dispatch_bundle_${bundle.algorithm}.json`,
+        JSON.stringify(bundle, null, 2),
+        'application/json'
+      );
+      appendIoLog({
+        stage: 'SPRAY_CMD_OUT',
+        status: 'OK',
+        summary: `Exported ${bundle.uavMissions.length}-UAV spray bundle (${bundle.algorithm}, ${bundle.totalEnergy} E)`,
+      });
+    }
+  };
+
+  const handleRunAutonomousScout = (animate: boolean) => {
+    if (surveyTimerRef.current !== null) {
+      window.clearInterval(surveyTimerRef.current);
+      surveyTimerRef.current = null;
+    }
+    setIsPlaying(false);
+    setFrameIndex(0);
+    setScoutEnabled(true);
+
+    const nextScoutMap = generateMockScoutMap(
+      rawBaseGrid,
+      seed + scoutScanVersion * 131,
+      scoutProfile,
+      sensorConfig,
+      growthStage
+    );
+    const res = runAutonomousScoutSurvey(rawBaseGrid, nextScoutMap, {
+      chemicalMode,
+      exclusionPolicy,
+      obstacleFlightRule,
+      sameDroneMode,
+      collaborativeScout,
+      fleetSize: effectiveFleetSize,
+      dockAssignments,
+      energyConfig,
+      windConfig: effectiveWindConfig,
+      swathRadius: 2,
+      driftBufferEnabled,
+      recordFrames: true,
+    });
+    setScoutSurveyResult(res);
+    setAlgorithm(res.recommendation.recommended);
+    if (sameDroneMode && topTab === 'FLEET') {
+      setTopTab('SINGLE');
+    }
+
+    if (!animate || res.frames.length <= 1) {
+      setIsSurveying(false);
+      setSurveyFrameIdx(res.frames.length - 1);
+      return;
+    }
+
+    setIsSurveying(true);
+    setSurveyFrameIdx(0);
+    let cursor = 0;
+    const stride = Math.max(1, Math.floor(res.frames.length / 90));
+    surveyTimerRef.current = window.setInterval(() => {
+      cursor += stride;
+      if (cursor >= res.frames.length - 1) {
+        if (surveyTimerRef.current !== null) {
+          window.clearInterval(surveyTimerRef.current);
+          surveyTimerRef.current = null;
+        }
+        setSurveyFrameIdx(res.frames.length - 1);
+        setIsSurveying(false);
+      } else {
+        setSurveyFrameIdx(cursor);
+      }
+    }, 28);
+  };
+
+  const handleLoadDatasetToWorkbench = (dataset: FarmDatasetRecord, dockMode: DatasetDockMode) => {
+    const dockOverride = dockMode === 'NATIVE' ? dataset.recommendedDockMode : dockMode;
+    const compiled = buildFieldGridAndScoutFromDataset(
+      dataset,
+      dataset.recommendedChemicalMode,
+      exclusionPolicy,
+      dockOverride
+    );
+    setRawBaseGrid(compiled.baseGrid);
+    const hubs = compiled.baseGrid.getDockHubs();
+    setCustomDocks(hubs.map((h) => ({ ...h, centerCoordinates: { ...h.centerCoordinates } })));
+    setDockPreset(hubs.length === 1 ? 'SINGLE_DOCK' : 'CORNERS');
+    setDockAssignments(hubs.length === 1 ? [0, 0, 0, 0] : [0, 1, 2, 3]);
+    setChemicalMode(dataset.recommendedChemicalMode);
+    setGpsOptions((prev) => ({ ...prev, cellSizeMeters: dataset.cellSizeMeters }));
+    setScoutEnabled(false);
+    setScoutSurveyResult(null);
+    setTopology('CUSTOM_FIELD');
+    setFrameIndex(0);
+    setIsPlaying(false);
+    setComparisonRows(null);
+    setTopTab('FLEET');
+  };
+
+  const scoutSurveyOverlay = useMemo(() => {
+    if (!isSurveying || !scoutSurveyResult) return null;
+    const mask = new Uint8Array(1600);
+    const limit = Math.min(surveyFrameIdx, scoutSurveyResult.frames.length - 1);
+    for (let f = 0; f <= limit; f++) {
+      for (const idx of scoutSurveyResult.frames[f].newlySensedIndices) {
+        mask[idx] = 1;
+      }
+    }
+    const curFrame = scoutSurveyResult.frames[limit];
+    return curFrame
+      ? {
+          position: curFrame.position,
+          heading: curFrame.heading,
+          uavPositions: curFrame.uavPositions,
+          swathRadius: 2,
+          discoveredMask: mask,
+        }
+      : null;
+  }, [isSurveying, scoutSurveyResult, surveyFrameIdx]);
+
+  const surveyProgressPct =
+    scoutSurveyResult && scoutSurveyResult.frames.length > 0
+      ? ((Math.min(surveyFrameIdx, scoutSurveyResult.frames.length - 1) + 1) /
+          scoutSurveyResult.frames.length) *
+        100
+      : 0;
+
   const raceLeadAlgo = selectedRaceAlgos[0] ?? algorithm;
   const raceLeadMission = raceMissions[raceLeadAlgo];
   const summarySourceFrame =
@@ -1076,7 +1423,7 @@ export const App: React.FC = () => {
             </div>
             <div>
               <h1 className="text-sm sm:text-base font-bold tracking-tight text-white font-mono">
-                AgriSwarm UAV Mission Planner &amp; DAA Solver
+                Energy Aware Multi-UAV Area Coverage and Route Optimization for Agriculture
               </h1>
               <p className="text-[11px] text-slate-400">
                 Design Field &amp; Docks • Color-Coded Obstacles • Multi-UAV DAA Coverage
@@ -1151,6 +1498,7 @@ export const App: React.FC = () => {
             loggedMissionKeyRef.current = '';
           }}
           onExportHistoryCsv={handleExportHistoryCsv}
+          onLoadDatasetToWorkbench={handleLoadDatasetToWorkbench}
         />
       ) : (
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-5 sm:px-6 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -1182,8 +1530,63 @@ export const App: React.FC = () => {
                     setFrameIndex(0);
                     setIsPlaying(false);
                   }}
+                  sensorConfig={sensorConfig}
+                  setSensorConfig={(c) => {
+                    setSensorConfig(c);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  growthStage={growthStage}
+                  setGrowthStage={(g) => {
+                    setGrowthStage(g);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  driftBufferEnabled={driftBufferEnabled}
+                  setDriftBufferEnabled={(v) => {
+                    setDriftBufferEnabled(v);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  abortOnStorm={abortOnStorm}
+                  setAbortOnStorm={(v) => {
+                    setAbortOnStorm(v);
+                    setFrameIndex(0);
+                    setIsPlaying(false);
+                  }}
+                  showTransect={showTransect}
+                  setShowTransect={setShowTransect}
                   compileSummary={compileSummary}
-                  onRescanMock={() => setScoutScanVersion((v) => v + 1)}
+                  onRescanMock={() => {
+                    setScoutScanVersion((v) => v + 1);
+                    setScoutSurveyResult(null);
+                  }}
+                  sameDroneMode={sameDroneMode}
+                  setSameDroneMode={setSameDroneMode}
+                  collaborativeScout={collaborativeScout}
+                  setCollaborativeScout={setCollaborativeScout}
+                  isSurveying={isSurveying}
+                  surveyProgressPct={surveyProgressPct}
+                  scoutSurveyResult={scoutSurveyResult}
+                  onRunAutonomousScout={handleRunAutonomousScout}
+                  onApplyScoutWinnerAndRun={() => {
+                    if (!scoutSurveyResult) return;
+                    setAlgorithm(scoutSurveyResult.recommendation.recommended);
+                    setFrameIndex(0);
+                    setIsPlaying(true);
+                  }}
+                  droneEndpointUrl={droneEndpointUrl}
+                  setDroneEndpointUrl={setDroneEndpointUrl}
+                  droneIoLogs={droneIoLogs}
+                  ingestedTelemetryCount={ingestedSamples ? ingestedSamples.length : null}
+                  processedIoAlgo={processedIoAlgo}
+                  missionEnergy={fleetMission.metrics.totalEnergy}
+                  missionTimeSec={fleetMission.metrics.totalMissionTimeSec}
+                  onExportScanCommand={handleExportScanCommand}
+                  onDownloadSampleTelemetry={handleDownloadSampleTelemetry}
+                  onImportTelemetryText={handleImportTelemetryText}
+                  onProcessTelemetryToMap={handleProcessTelemetryToMap}
+                  onSendSprayCommand={handleSendSprayCommand}
                 />
 
                 <FieldDesignerBar
@@ -1349,6 +1752,8 @@ export const App: React.FC = () => {
                 brushShape={brushShape}
                 showElevationOverlay={showElevationOverlay}
                 scoutMap={activeScoutMap}
+                scoutSurveyOverlay={scoutSurveyOverlay}
+                transectRowY={showTransect ? transectRowY : null}
                 uavs={activeFrame?.uavs ?? []}
                 trails={partialTrails}
                 fullTrails={fleetMission.fullTrails}
@@ -1375,6 +1780,17 @@ export const App: React.FC = () => {
                 selectedAlgos={selectedRaceAlgos}
                 frameIndex={frameIndex}
                 windConfig={windConfig}
+              />
+            )}
+
+            {activeSimMode === 'FLEET' && showTransect && (
+              <CanopyTransectProfile
+                grid={displayGrid}
+                scoutMap={activeScoutMap}
+                sliceRowY={transectRowY}
+                onChangeSliceRowY={setTransectRowY}
+                sensorConfig={sensorConfig}
+                onClose={() => setShowTransect(false)}
               />
             )}
 
@@ -1483,6 +1899,36 @@ export const App: React.FC = () => {
               setSlopeClimbEnergy={setSlopeClimbEnergy}
               payloadWeightFactor={payloadWeightFactor}
               setPayloadWeightFactor={setPayloadWeightFactor}
+              dockPadCapacity={dockPadCapacity}
+              setDockPadCapacity={(v) => {
+                setDockPadCapacity(v);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              batteryChargeMode={batteryChargeMode}
+              setBatteryChargeMode={(m) => {
+                setBatteryChargeMode(m);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              dockServiceSequence={dockServiceSequence}
+              setDockServiceSequence={(s) => {
+                setDockServiceSequence(s);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              batteryChargeRate={batteryChargeRate}
+              setBatteryChargeRate={(v) => {
+                setBatteryChargeRate(v);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
+              tankRefillRate={tankRefillRate}
+              setTankRefillRate={(v) => {
+                setTankRefillRate(v);
+                setFrameIndex(0);
+                setIsPlaying(false);
+              }}
             />
           </div>
 

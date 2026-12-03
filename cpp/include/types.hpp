@@ -128,9 +128,44 @@ struct EnergyConfig {
   double payloadWeightFactor = 0.28;
   double batteryCapacity = 170.0;
   int tankCapacity = 80;
-  int rechargeTicks = 3;
+  int rechargeTicks = 14;
   int dockPadCapacity = 1;
+  double secondsPerTick = 2.0;
+  bool batterySwapMode = false;
+  double batteryChargeRatePerTick = 14.0;
+  int batterySwapTicks = 6;
+  double tankRefillRatePerTick = 8.0;
+  int hosePrimeTicks = 2;
+  bool sequentialDockService = false;
 };
+
+struct DockServiceBreakdown {
+  int batteryTicks = 0;
+  int refillTicks = 0;
+  int primeTicks = 0;
+  int totalServiceTicks = 1;
+};
+
+inline DockServiceBreakdown computeDockServiceBreakdown(
+    double batteryUsed, double tankUsed, const EnergyConfig& cfg) {
+  int batteryTicks = 0;
+  if (batteryUsed > 0.05) {
+    batteryTicks = cfg.batterySwapMode
+        ? std::max(1, cfg.batterySwapTicks)
+        : std::max(1, static_cast<int>(std::ceil(batteryUsed / std::max(1.0, cfg.batteryChargeRatePerTick))));
+  }
+  int refillTicks = 0;
+  if (tankUsed > 0.05) {
+    refillTicks = std::max(1, static_cast<int>(std::ceil(tankUsed / std::max(1.0, cfg.tankRefillRatePerTick))));
+  }
+  int activePrime = (batteryTicks > 0 || refillTicks > 0) ? std::max(0, cfg.hosePrimeTicks) : 0;
+  int core = cfg.sequentialDockService ? (batteryTicks + refillTicks) : std::max(batteryTicks, refillTicks);
+  return {batteryTicks, refillTicks, activePrime, std::max(1, core + activePrime)};
+}
+
+inline int computeExpectedDockServiceTicks(const EnergyConfig& cfg) {
+  return computeDockServiceBreakdown(cfg.batteryCapacity * 0.78, cfg.tankCapacity * 0.85, cfg).totalServiceTicks;
+}
 
 enum PlannerAlgo : uint8_t {
   GREEDY_BASELINE = 0,
@@ -167,6 +202,13 @@ struct MissionMetrics {
   int hoverWaitTicks = 0;
   int sortiesCount = 0;
   int makespanTicks = 0;
+  double flightTimeSec = 0.0;
+  double batteryChargeTimeSec = 0.0;
+  double tankRefillTimeSec = 0.0;
+  double hoverWaitTimeSec = 0.0;
+  double totalMissionTimeSec = 0.0;
+  int totalChargeTicks = 0;
+  int totalRefillTicks = 0;
   int conflictsResolved = 0;
   double avgHotspotLatency = 0.0;
   double computeTimeMs = 0.0;

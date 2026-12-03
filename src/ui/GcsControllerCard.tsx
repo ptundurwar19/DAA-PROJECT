@@ -24,10 +24,18 @@ interface GcsControllerCardProps {
 const STATUS_BADGE: Record<UAVSnapshot['status'], { label: string; cls: string }> = {
   COVERING: { label: 'SPRAYING', cls: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30' },
   RETURNING: { label: 'RTL', cls: 'text-amber-300 bg-amber-500/15 border-amber-500/30' },
-  RECHARGING: { label: 'REFILL', cls: 'text-cyan-300 bg-cyan-500/15 border-cyan-500/30' },
+  RECHARGING: { label: 'DOCK SVC', cls: 'text-cyan-300 bg-cyan-500/15 border-cyan-500/30' },
   HOLDING: { label: 'HOLD', cls: 'text-sky-300 bg-sky-500/15 border-sky-500/30' },
   COMPLETED: { label: 'DONE', cls: 'text-slate-300 bg-slate-800 border-slate-700' },
   FAULTED: { label: 'FAULT', cls: 'text-red-300 bg-red-500/20 border-red-500/40' },
+};
+
+const PHASE_LABEL: Record<UAVSnapshot['dockServicePhase'], string> = {
+  NONE: 'SPRAYING',
+  WAITING_PAD: 'PAD QUEUE',
+  CHARGING_BATTERY: 'CHARGING BATT',
+  REFILLING_TANK: 'REFILLING TANK',
+  TURNAROUND: 'HOSE PRIME',
 };
 
 export const GcsControllerCard: React.FC<GcsControllerCardProps> = ({
@@ -74,6 +82,12 @@ export const GcsControllerCard: React.FC<GcsControllerCardProps> = ({
           const batPct = Math.round((uav.battery / Math.max(1, uav.maxBattery)) * 100);
           const tankPct = Math.round((uav.tank / Math.max(1, uav.maxTank)) * 100);
           const badge = STATUS_BADGE[uav.status];
+          const liveBadgeLabel =
+            uav.status === 'RECHARGING'
+              ? `${PHASE_LABEL[uav.dockServicePhase]} (${uav.rechargeTicksLeft}t)`
+              : uav.dockServicePhase === 'WAITING_PAD'
+              ? 'PAD QUEUE'
+              : badge.label;
 
           return (
             <div
@@ -94,7 +108,7 @@ export const GcsControllerCard: React.FC<GcsControllerCardProps> = ({
                   </span>
                 </div>
                 <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${badge.cls}`}>
-                  {badge.label}
+                  {liveBadgeLabel}
                 </span>
               </div>
 

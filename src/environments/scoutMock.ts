@@ -7,8 +7,18 @@
  */
 
 import { FieldGrid } from '../simulation/FieldGrid';
+import {
+  DEFAULT_TOP_DOWN_SENSOR_CONFIG,
+  ELEVATION_LEVEL_METERS,
+  FieldHeightSummary,
+  GROWTH_STAGE_META,
+  computeSensorFieldRmse,
+  estimateTopDownCellHeight,
+  summarizeFieldHeights,
+} from '../simulation/canopyHeight';
 import { validateFieldConnectivity } from '../simulation/connectivity';
 import { SeededRNG } from '../simulation/rng';
+import { Heading } from '../simulation/plannerTypes';
 import {
   CellType,
   ChemicalMode,
@@ -16,10 +26,12 @@ import {
   FieldScoutMap,
   GRID_HEIGHT,
   GRID_WIDTH,
+  GrowthStage,
   ObstacleKind,
   ScoutCellTelemetry,
   ScoutProfile,
   TOTAL_CELLS,
+  TopDownSensorConfig,
 } from '../simulation/types';
 
 export interface ScoutCompileSummary {
@@ -30,21 +42,29 @@ export interface ScoutCompileSummary {
   heavyDoseCells: number;
   protectedObstacles: number;
   preTreatedTransit: number;
+  bufferedSafetyCells: number;
   totalChemicalLiters: number;
   uniformBaselineLiters: number;
   chemicalSavedPercent: number;
+  heightSummary: FieldHeightSummary;
+  sensorRmseMeters: number;
 }
 
 /**
- * Generates deterministic mocked multispectral scout telemetry for a 40x40 field.
+ * Generates deterministic top-down aerial scout telemetry for a 40x40 field,
+ * modeling LiDAR / RGB SfM Parallax / Day-0 DTM+ToF / Solar Shadow height measurement
+ * and multi-stage crop growth progression (Day 0 -> Day 30 -> Day 60 -> Day 90).
  */
 export function generateMockScoutMap(
   baseGrid: FieldGrid,
   seed: number,
-  profile: ScoutProfile = 'NITROGEN_GRADIENT'
+  profile: ScoutProfile = 'NITROGEN_GRADIENT',
+  sensorConfig: TopDownSensorConfig = DEFAULT_TOP_DOWN_SENSOR_CONFIG,
+  growthStage: GrowthStage = 'DAY_60_MID_CANOPY'
 ): FieldScoutMap {
   const rng = new SeededRNG((seed ^ 0x517cc1b7) >>> 0);
   const cells: ScoutCellTelemetry[] = new Array(TOTAL_CELLS);
+  const stageMeta = GROWTH_STAGE_META[growthStage];
 
   // Deterministic outbreak / weed / pre-sprayed cluster centers
   const clusterA = { x: rng.nextInt(8, 16), y: rng.nextInt(8, 16) };
@@ -59,13 +79,44 @@ export function generateMockScoutMap(
       const isPhysicalObs = cell === CellType.OBSTACLE && !baseGrid.isPreTreatedPlant(idx);
       const isFallow = cell === CellType.FALLOW;
 
+      const dtmMeters = baseGrid.getElevationByIndex(idx) * ELEVATION_LEVEL_METERS;
+      const existingCanopyTier = baseGrid.getCanopyHeightByIndex(idx);
+      const signedNoise = (rng.next() - 0.5) * 2.0;
+
       if (isDock || isPhysicalObs) {
+        const obsKind = baseGrid.getObstacleKindByIndex(idx);
+        const obsRawHeight = isDock
+          ? 0.0
+          : obsKind === ObstacleKind.TERRAIN_ROCK
+          ? 1.9
+          : obsKind === ObstacleKind.INFRASTRUCTURE
+          ? 4.2
+          : 3.8;
+        const ht = estimateTopDownCellHeight(
+          dtmMeters,
+          dtmMeters + obsRawHeight,
+          false,
+          sensorConfig,
+          signedNoise * 0.5
+        );
         cells[idx] = {
           ndvi: 0.1,
           nitrogenDeficit: 0,
           pestSeverity: 0,
           weedDensity: 0,
-          canopyHeight: isPhysicalObs ? 3.8 : 0.0,
+          dtmMeters: ht.dtmMeters,
+          dsmMeters: ht.dsmMeters,
+          chmMeters: ht.chmMeters,
+          tofRangeMeters: ht.tofRangeMeters,
+          flightClearanceMeters: ht.flightClearanceMeters,
+          heightClass: ht.heightClass,
+          canopyHeight: ht.chmMeters,
+          groundTruthChmMeters: ht.groundTruthChmMeters,
+          estimationErrorMeters: ht.estimationErrorMeters,
+          sensorMethod: sensorConfig.method,
+          lidarDeltaNs: ht.lidarDeltaNs,
+          sfmDisparityPx: ht.sfmDisparityPx,
+          shadowLengthMeters: ht.shadowLengthMeters,
           alreadySprayed: false,
           isCropPlant: false,
         };
@@ -82,7 +133,13 @@ export function generateMockScoutMap(
       let nitrogenDeficit = 1;
       let pestSeverity = 0;
       let weedDensity = 0;
-      let canopyHeight = 0.8 + noise * 0.6;
+      let rawCanopyHeight = isFallow
+        ? 0.12 + noise * 0.14
+        : existingCanopyTier === 2
+        ? 2.4 + noise * 0.5
+        : existingCanopyTier === 1
+        ? 1.65 + noise * 0.45
+        : 0.8 + noise * 0.55;
       let alreadySprayed = false;
       let isCropPlant = !isFallow;
 
@@ -121,7 +178,7 @@ export function generateMockScoutMap(
         const inFurrow = x % 2 === 1 && x > 3 && x < GRID_WIDTH - 4;
         if (inFurrow) {
           isCropPlant = false;
-          canopyHeight = 0.25;
+          rawCanopyHeight = 0.25;
           if (dA < 8.5 || dB < 8.5 || noise > 0.48) {
             weedDensity = dA < 4.5 || dB < 4.5 ? 2 : 1;
           }
@@ -140,38 +197,72 @@ export function generateMockScoutMap(
           alreadySprayed = true;
           ndvi = 0.82;
           nitrogenDeficit = 0;
-          canopyHeight = 2.1;
+          rawCanopyHeight = 2.1;
         } else if (dA < 4.2) {
           pestSeverity = 3;
           nitrogenDeficit = 2;
           ndvi = 0.32;
-          canopyHeight = 2.0;
+          rawCanopyHeight = 2.0;
         } else if (dB < 5.0) {
           weedDensity = 2;
           isCropPlant = false;
+          rawCanopyHeight = 0.28;
         } else if (noise > 0.92 && !baseGrid.isDockZone(x, y)) {
-          canopyHeight = 3.6; // Tall mature tree obstacle (>= 3.2m)
+          rawCanopyHeight = 3.6; // Tall mature tree obstacle (>= 3.2m)
         } else if (noise > 0.65 && !isFallow) {
-          canopyHeight = 1.9 + noise * 0.7; // Mid-sized sprayable fruit tree (1.9..2.6m)
+          rawCanopyHeight = 1.9 + noise * 0.7; // Mid-sized sprayable fruit tree (1.9..2.6m)
           nitrogenDeficit = 1;
         } else {
           nitrogenDeficit = noise > 0.6 ? 0 : 1;
         }
       }
 
+      const scaledCanopyHeight = isFallow
+        ? rawCanopyHeight
+        : rawCanopyHeight >= 3.2
+        ? rawCanopyHeight
+        : Math.max(0.05, rawCanopyHeight * stageMeta.heightScale);
+      const scaledNdvi = Math.max(0.12, Math.min(0.95, ndvi + stageMeta.ndviOffset));
+      const ht = estimateTopDownCellHeight(
+        dtmMeters,
+        dtmMeters + scaledCanopyHeight,
+        isCropPlant,
+        sensorConfig,
+        signedNoise
+      );
+
       cells[idx] = {
-        ndvi: Number(ndvi.toFixed(2)),
+        ndvi: Number(scaledNdvi.toFixed(2)),
         nitrogenDeficit,
         pestSeverity,
         weedDensity,
-        canopyHeight: Number(canopyHeight.toFixed(2)),
+        dtmMeters: ht.dtmMeters,
+        dsmMeters: ht.dsmMeters,
+        chmMeters: ht.chmMeters,
+        tofRangeMeters: ht.tofRangeMeters,
+        flightClearanceMeters: ht.flightClearanceMeters,
+        heightClass: ht.heightClass,
+        canopyHeight: ht.chmMeters,
+        groundTruthChmMeters: ht.groundTruthChmMeters,
+        estimationErrorMeters: ht.estimationErrorMeters,
+        sensorMethod: sensorConfig.method,
+        lidarDeltaNs: ht.lidarDeltaNs,
+        sfmDisparityPx: ht.sfmDisparityPx,
+        shadowLengthMeters: ht.shadowLengthMeters,
         alreadySprayed,
         isCropPlant,
       };
     }
   }
 
-  return { profile, seed, cells };
+  return {
+    profile,
+    seed,
+    sensorMethod: sensorConfig.method,
+    growthStage,
+    sensorRmseMeters: computeSensorFieldRmse(cells),
+    cells,
+  };
 }
 
 /**
@@ -183,9 +274,13 @@ export function compileScoutMapToFieldGrid(
   baseGrid: FieldGrid,
   scoutMap: FieldScoutMap,
   chemicalMode: ChemicalMode,
-  exclusionPolicy: ExclusionPolicy
+  exclusionPolicy: ExclusionPolicy,
+  driftBuffer?: { enabled: boolean; windDirection: Heading; windStrength: number }
 ): ScoutCompileSummary {
   const out = baseGrid.clone();
+  const stageDoseScale = scoutMap.growthStage
+    ? GROWTH_STAGE_META[scoutMap.growthStage].doseScale
+    : 1.0;
 
   let targetSprayCells = 0;
   let lightDoseCells = 0;
@@ -193,6 +288,7 @@ export function compileScoutMapToFieldGrid(
   let heavyDoseCells = 0;
   let protectedObstacles = 0;
   let preTreatedTransit = 0;
+  let bufferedSafetyCells = 0;
   let totalChemicalLiters = 0;
   let totalCandidatePlants = 0;
 
@@ -202,6 +298,8 @@ export function compileScoutMapToFieldGrid(
       if (out.isDockZone(x, y)) continue;
 
       const s = scoutMap.cells[idx];
+      out.setChmMetersByIndex(idx, s.chmMeters);
+      out.setChmErrorByIndex(idx, s.estimationErrorMeters ?? 0);
       const wasPhysicalObstacle =
         baseGrid.getCellByIndex(idx) === CellType.OBSTACLE && !baseGrid.isPreTreatedPlant(idx);
 
@@ -267,10 +365,10 @@ export function compileScoutMapToFieldGrid(
         } else {
           standardDoseCells++;
         }
-        out.setDosageByIndex(idx, dose);
+        out.setDosageByIndex(idx, Number(Math.max(0.5, Math.min(3.0, dose * stageDoseScale)).toFixed(1)));
         out.setPriorityByIndex(idx, prio);
         targetSprayCells++;
-        totalChemicalLiters += dose;
+        totalChemicalLiters += out.getDosageByIndex(idx);
       } else if (chemicalMode === 'PESTICIDE') {
         if (!s.isCropPlant) {
           out.setCell(x, y, CellType.FALLOW);
@@ -289,10 +387,10 @@ export function compileScoutMapToFieldGrid(
         const prio = s.pestSeverity >= 3 ? 3 : s.pestSeverity === 2 || canopyTier >= 1 ? 2 : 1;
         if (dose >= 2.0) heavyDoseCells++;
         else standardDoseCells++;
-        out.setDosageByIndex(idx, dose);
+        out.setDosageByIndex(idx, Number(Math.max(0.5, Math.min(3.0, dose * stageDoseScale)).toFixed(1)));
         out.setPriorityByIndex(idx, prio);
         targetSprayCells++;
-        totalChemicalLiters += dose;
+        totalChemicalLiters += out.getDosageByIndex(idx);
       } else {
         // WEEDICIDE: Spray ground weeds; both short crop plants and mid-sized trees become protected overfly/obstacles!
         if (s.isCropPlant && (s.weedDensity === 0 || canopyTier >= 1)) {
@@ -310,10 +408,10 @@ export function compileScoutMapToFieldGrid(
         const prio = s.weedDensity >= 2 ? 3 : 2;
         if (dose >= 2.0) heavyDoseCells++;
         else standardDoseCells++;
-        out.setDosageByIndex(idx, dose);
+        out.setDosageByIndex(idx, Number(Math.max(0.5, Math.min(3.0, dose * stageDoseScale)).toFixed(1)));
         out.setPriorityByIndex(idx, prio);
         targetSprayCells++;
-        totalChemicalLiters += dose;
+        totalChemicalLiters += out.getDosageByIndex(idx);
       }
     }
   }
@@ -367,6 +465,49 @@ export function compileScoutMapToFieldGrid(
     out.applyDockingHubs();
   }
 
+  // Optional Wind-Drift Safety Buffer: skip 1 cell downwind of NFZ / PROTECTED_PLANT / PRE_TREATED under strong wind
+  if (driftBuffer?.enabled && driftBuffer.windStrength >= 0.28) {
+    const deltas: [number, number][] = [
+      [0, -1],
+      [1, 0],
+      [0, 1],
+      [-1, 0],
+    ];
+    const [dx, dy] = deltas[driftBuffer.windDirection] ?? [1, 0];
+    const toBuffer: number[] = [];
+    for (let y = 0; y < GRID_HEIGHT; y++) {
+      for (let x = 0; x < GRID_WIDTH; x++) {
+        const idx = y * GRID_WIDTH + x;
+        const cell = out.getCellByIndex(idx);
+        const kind = out.getObstacleKindByIndex(idx);
+        const isProtectedSource =
+          (cell === CellType.OBSTACLE &&
+            (kind === ObstacleKind.PROTECTED_PLANT || kind === ObstacleKind.NO_FLY_ZONE)) ||
+          (cell === CellType.PRE_TREATED && out.isPreTreatedPlant(idx));
+        if (isProtectedSource) {
+          const bx = x + dx;
+          const by = y + dy;
+          if (out.isInBounds(bx, by) && !out.isDockZone(bx, by)) {
+            const bIdx = out.getIndex(bx, by);
+            if (out.getCellByIndex(bIdx) === CellType.UNCOV_CROP) {
+              toBuffer.push(bIdx);
+            }
+          }
+        }
+      }
+    }
+    for (const bIdx of toBuffer) {
+      if (out.getCellByIndex(bIdx) === CellType.UNCOV_CROP) {
+        const prevDose = out.getDosageByIndex(bIdx);
+        out.setCellByIndex(bIdx, CellType.PRE_TREATED);
+        out.setPreTreatedMaskByIndex(bIdx, true);
+        bufferedSafetyCells++;
+        targetSprayCells = Math.max(0, targetSprayCells - 1);
+        totalChemicalLiters = Math.max(0, totalChemicalLiters - prevDose);
+      }
+    }
+  }
+
   const uniformBaselineLiters = Math.max(totalChemicalLiters, totalCandidatePlants * 1.0);
   const chemicalSavedPercent =
     uniformBaselineLiters > 0
@@ -381,8 +522,11 @@ export function compileScoutMapToFieldGrid(
     heavyDoseCells,
     protectedObstacles,
     preTreatedTransit,
+    bufferedSafetyCells,
     totalChemicalLiters: Number(totalChemicalLiters.toFixed(1)),
     uniformBaselineLiters,
     chemicalSavedPercent,
+    heightSummary: summarizeFieldHeights(scoutMap.cells),
+    sensorRmseMeters: scoutMap.sensorRmseMeters ?? computeSensorFieldRmse(scoutMap.cells),
   };
 }

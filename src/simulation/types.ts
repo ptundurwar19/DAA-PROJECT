@@ -75,12 +75,53 @@ export type ScoutProfile =
   | 'INTER_ROW_WEEDS'
   | 'MIXED_ORCHARD_SCAN';
 
+export type CanopyHeightClass =
+  | 'BARE_SOIL'
+  | 'GROUND_CROP'
+  | 'MID_SHRUB'
+  | 'ORCHARD_TREE'
+  | 'TALL_BARRIER';
+
+export type TopDownSensorMethod =
+  | 'MULTI_RETURN_LIDAR'
+  | 'RGB_SFM_PARALLAX'
+  | 'DAY0_DTM_TOF'
+  | 'SOLAR_SHADOW';
+
+export type GrowthStage =
+  | 'DAY_0_BARE'
+  | 'DAY_30_SEEDLING'
+  | 'DAY_60_MID_CANOPY'
+  | 'DAY_90_MATURE';
+
+export interface TopDownSensorConfig {
+  method: TopDownSensorMethod;
+  surveyAltMeters: number;   // Top-down flight AGL (e.g., 12 m)
+  overlapPercent: number;    // For RGB SfM photogrammetry (60..90%)
+  focalLengthMm: number;     // Camera focal length (e.g., 24 mm)
+  baselineMeters: number;    // Stereo camera baseline B between overlapping frames
+  solarElevationDeg: number; // Sun elevation angle for shadow fallback (15..75 deg)
+  sensorNoiseMeters: number; // Nominal measurement noise std-dev (m)
+}
+
 export interface ScoutCellTelemetry {
   ndvi: number;              // 0.15 .. 0.95 (crop vigor)
   nitrogenDeficit: number;   // 0 = sufficient, 1 = mild, 2 = severe
   pestSeverity: number;      // 0 = healthy, 1 = mild, 2 = moderate, 3 = severe blight
   weedDensity: number;       // 0 = clean, 1 = light weeds, 2 = dense weeds
-  canopyHeight: number;      // meters (0.2 .. 4.5m; >= 3.0m tall tree/barrier)
+  dtmMeters: number;         // Bare-earth terrain elevation (m)
+  dsmMeters: number;         // Top-of-canopy surface elevation (m)
+  chmMeters: number;         // Canopy Height Model = DSM - DTM (m)
+  tofRangeMeters: number;    // Survey downward ToF distance to surface (m)
+  flightClearanceMeters: number; // Safe spray altitude = DSM + nozzle clearance (m)
+  heightClass: CanopyHeightClass;
+  canopyHeight: number;      // meters (alias of chmMeters; >= 3.2m tall tree/barrier)
+  groundTruthChmMeters?: number;
+  estimationErrorMeters?: number;
+  sensorMethod?: TopDownSensorMethod;
+  lidarDeltaNs?: number;
+  sfmDisparityPx?: number;
+  shadowLengthMeters?: number;
   alreadySprayed: boolean;   // previously sprayed within re-entry interval
   isCropPlant: boolean;      // true = cultivated crop plant, false = track/weed/open soil
 }
@@ -88,6 +129,9 @@ export interface ScoutCellTelemetry {
 export interface FieldScoutMap {
   profile: ScoutProfile;
   seed: number;
+  sensorMethod?: TopDownSensorMethod;
+  growthStage?: GrowthStage;
+  sensorRmseMeters?: number;
   cells: ScoutCellTelemetry[]; // length 1600 (y * 40 + x)
 }
 

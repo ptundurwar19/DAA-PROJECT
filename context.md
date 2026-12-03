@@ -1,4 +1,4 @@
-# Project Context: Multi-UAV Precision Agriculture Coverage Path Planning (CS3212 DAA)
+# Project Context: Energy Aware Multi-UAV Area Coverage and Route Optimization for Agriculture
 
 ## 1. Overview
 This project is a dual-runtime (**Headless TypeScript / React 19 + Vite** + **ISO C++14 engine**) research workbench for **Energy-Aware, Wind-Adaptive, Tank-Constrained, Fault-Tolerant Multi-UAV Coverage Path Planning (E-CPP)** in Precision Agriculture, developed for **CS3212: Design and Analysis of Algorithms (Units I–VI)**.

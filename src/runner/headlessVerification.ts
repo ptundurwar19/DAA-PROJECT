@@ -13,6 +13,26 @@ import { packSortieKnapsackDP } from '../simulation/dpSortie';
 import { ALL_ALGORITHMS, DEFAULT_ENERGY_CONFIG, DEFAULT_WIND_CONFIG, WEATHER_PRESETS } from '../simulation/plannerTypes';
 import { compareAlgorithmsOnField, runCoverageMission } from '../simulation/planners';
 import {
+  DEFAULT_TOP_DOWN_SENSOR_CONFIG,
+  classifyCanopyHeight,
+  computeCellHeightTelemetry,
+  estimateTopDownCellHeight,
+} from '../simulation/canopyHeight';
+import { runAutonomousScoutSurvey } from '../simulation/autonomousScout';
+import {
+  buildSprayDispatchBundle,
+  exportAutonomousScanCommand,
+  exportSampleDroneTelemetryJson,
+  parseIncomingDroneTelemetry,
+  processIncomingDroneTelemetry,
+} from '../simulation/droneIoBridge';
+import {
+  FARM_DATASET_LIBRARY,
+  evaluateDatasetSuite,
+  parseEsriAsciiGrid,
+  parseFarmDatasetCsv,
+} from '../datasets';
+import {
   analyzeFieldAndRecommendPlanner,
   exportUavToMavlinkWaypoints,
   exportUavToQGCPlanJson,
@@ -401,6 +421,277 @@ assert(
 
 console.log(
   `[TEST 14] ✓ Sprayable Mid-Sized Tree Canopies (Fertilizer vs Weedicide) & Weather Physics (Clear/Mist/Hot) verified.`
+);
+
+// Test 15: Canopy Height Model (CHM = DSM - DTM, ToF Cross-Check, Classification)
+const groundCell = computeCellHeightTelemetry(3.0, 3.9, true);
+assert(Math.abs(groundCell.chmMeters - 0.9) < 1e-6, 'CHM must equal DSM - DTM (0.9m)');
+assert(groundCell.heightClass === 'GROUND_CROP' && groundCell.canopyTier === 0, '0.9m must classify as GROUND_CROP');
+const orchardCell = computeCellHeightTelemetry(1.5, 4.1, true);
+assert(Math.abs(orchardCell.chmMeters - 2.6) < 1e-6, 'CHM must equal DSM - DTM (2.6m)');
+assert(orchardCell.heightClass === 'ORCHARD_TREE' && orchardCell.canopyTier === 2, '2.6m must classify as ORCHARD_TREE tier 2');
+assert(Math.abs(orchardCell.flightClearanceMeters - 5.6) < 1e-6, 'Safe clearance alt must equal DSM + 1.5m');
+const barrierCls = classifyCanopyHeight(3.6, true);
+assert(barrierCls.isTallBarrier && barrierCls.heightClass === 'TALL_BARRIER', '>=3.2m must classify as TALL_BARRIER obstacle');
+console.log(
+  `[TEST 15] ✓ Canopy Height Model (CHM = DSM - DTM, ToF range, safe spray altitude & 5-class classification) verified.`
+);
+
+// Test 16: Autonomous 2-Phase Scout Survey -> Map Reconstruction -> Best Algo Selection -> Phase 2 Spray
+const rawScoutEnv = generateStructuredOrchard({ seed: 77 });
+const sensorScan = generateMockScoutMap(rawScoutEnv, 77, 'MIXED_ORCHARD_SCAN');
+for (const mode of ['FERTILIZER', 'PESTICIDE', 'WEEDICIDE'] as const) {
+  const scoutPhase = runAutonomousScoutSurvey(rawScoutEnv, sensorScan, {
+    chemicalMode: mode,
+    exclusionPolicy: 'STRICT_OBSTACLE',
+    sameDroneMode: true,
+    recordFrames: false,
+  });
+  assert(scoutPhase.discoveredCount === TOTAL_CELLS, 'Autonomous scout must scan all 1,600 cells');
+  assert(scoutPhase.refitTurnaroundSec > 0 && scoutPhase.surveyTimeSec > 0, 'Same-drone refit & survey timing must be positive');
+  const sprayPhase = runCoverageMission(scoutPhase.operationalGrid, {
+    algorithm: scoutPhase.recommendation.recommended,
+    fleetSize: 1,
+    recordFrames: false,
+  });
+  assert(sprayPhase.metrics.isComplete, `Phase 2 ${mode} spray with auto-selected algo must achieve 100% coverage`);
+}
+console.log(
+  `[TEST 16] ✓ Autonomous 2-Phase Scout -> Map -> Best Algo -> Spray pipeline (Same-Drone Refit + Fert/Pest/Weed) verified.`
+);
+
+// Test 17: Realistic Separated Battery Charging & Chemical Tank Refill Timing + SINGLE_DOCK Contention
+const parallelSingleDock = runCoverageMission(singleDockFarm, {
+  algorithm: 'PROPOSED_FLOW_STC_V3',
+  fleetSize: 3,
+  dockAssignments: [0, 0, 0],
+  energyConfig: {
+    ...DEFAULT_ENERGY_CONFIG,
+    batteryCapacity: 150,
+    tankCapacity: 60,
+    dockServiceSequence: 'PARALLEL',
+  },
+  recordFrames: false,
+});
+const seqSingleDock = runCoverageMission(singleDockFarm, {
+  algorithm: 'PROPOSED_FLOW_STC_V3',
+  fleetSize: 3,
+  dockAssignments: [0, 0, 0],
+  energyConfig: {
+    ...DEFAULT_ENERGY_CONFIG,
+    batteryCapacity: 150,
+    tankCapacity: 60,
+    dockServiceSequence: 'SEQUENTIAL',
+  },
+  recordFrames: false,
+});
+assert(
+  parallelSingleDock.metrics.isComplete && seqSingleDock.metrics.isComplete,
+  '3-UAV SINGLE_DOCK missions under PARALLEL & SEQUENTIAL dock servicing must reach 100% coverage'
+);
+assert(
+  parallelSingleDock.metrics.batteryChargeTimeSec > 0 &&
+    parallelSingleDock.metrics.tankRefillTimeSec > 0 &&
+    parallelSingleDock.metrics.flightTimeSec > 0,
+  'Mission metrics must separately track flight, battery charge, and tank refill times'
+);
+assert(
+  seqSingleDock.metrics.totalMissionTimeSec > parallelSingleDock.metrics.totalMissionTimeSec,
+  'SEQUENTIAL dock service must take longer wall-clock time than PARALLEL service'
+);
+console.log(
+  `[TEST 17] ✓ Realistic Refill & Battery Charging Times (Parallel ${parallelSingleDock.metrics.totalMissionTimeSec.toFixed(0)}s vs Sequential ${seqSingleDock.metrics.totalMissionTimeSec.toFixed(0)}s) & 1-Dock Contention verified.`
+);
+
+// Test 18: 8-Farm Dataset Suite, CSV/ASC External Importers & Optimal Algorithm Portfolio Finder
+assert(FARM_DATASET_LIBRARY.length === 8, 'Dataset registry must contain 8 farm datasets');
+const csvSample = 'x,y,dtm,dsm,ndvi,pest,weed,obstacle\n0,0,0.0,1.2,0.75,0,0,0\n10,10,1.5,4.0,0.35,3,0,0\n';
+const parsedCsv = parseFarmDatasetCsv(csvSample, 'CSV_Probe');
+assert(parsedCsv.dsmMeters[10 * 40 + 10] === 4.0, 'CSV importer must preserve DSM meters');
+const ascSample = 'ncols 4\nnrows 4\nxllcorner 0\nyllcorner 0\ncellsize 5\nnodata_value -9999\n10 12 14 16\n10 12 14 16\n11 13 15 17\n11 13 15 17\n';
+const parsedAsc = parseEsriAsciiGrid(ascSample, 'ASC_Probe');
+assert(parsedAsc.dtmMeters.length === TOTAL_CELLS && parsedAsc.dtmMeters[TOTAL_CELLS - 1] > 0, 'ESRI ASCII importer must resample to 40x40');
+
+const dsSuite = evaluateDatasetSuite(FARM_DATASET_LIBRARY, {
+  fleetSize: 4,
+  dockMode: 'NATIVE',
+  energyConfig: DEFAULT_ENERGY_CONFIG,
+  windConfig: DEFAULT_WIND_CONFIG,
+});
+for (const ev of dsSuite.evaluations) {
+  for (const r of ev.rows) {
+    assert(r.metrics.isComplete, `Dataset ${ev.datasetId} with ${r.algorithm} failed 100% coverage`);
+  }
+}
+const p1 = dsSuite.portfolios[0];
+const p3 = dsSuite.portfolios[2];
+assert(
+  p3.meanRegretPct <= p1.meanRegretPct && p3.oracleCapturePct >= 98.0,
+  'Optimal 3-algorithm portfolio must reduce regret vs single algorithm and capture >=98% oracle performance'
+);
+console.log(
+  `[TEST 18] ✓ 8-Farm Dataset Suite (100% coverage across all 48 runs), CSV/ASC Importers & Best 3-Algo Set (${p3.algorithms.join(', ')}, ${p3.oracleCapturePct}% oracle) verified.`
+);
+
+// Test 19: 4 Top-Down Sensor Height Methods + CHM Error Drift Coupling
+const lidarEst = estimateTopDownCellHeight(
+  1.5,
+  4.0,
+  true,
+  { ...DEFAULT_TOP_DOWN_SENSOR_CONFIG, method: 'MULTI_RETURN_LIDAR' },
+  0.5
+);
+const sfmEst = estimateTopDownCellHeight(
+  1.5,
+  4.0,
+  true,
+  { ...DEFAULT_TOP_DOWN_SENSOR_CONFIG, method: 'RGB_SFM_PARALLAX' },
+  0.5
+);
+const shadowEst = estimateTopDownCellHeight(
+  1.5,
+  4.0,
+  true,
+  { ...DEFAULT_TOP_DOWN_SENSOR_CONFIG, method: 'SOLAR_SHADOW' },
+  0.5
+);
+assert(lidarEst.lidarDeltaNs > 0 && sfmEst.sfmDisparityPx > 0 && shadowEst.shadowLengthMeters > 0, 'Top-down sensor observables must be positive');
+assert(Math.abs(lidarEst.estimationErrorMeters) < Math.abs(shadowEst.estimationErrorMeters), 'Multi-return LiDAR must be more accurate than solar shadow');
+
+const lidarMap = generateMockScoutMap(openField, 91, 'NITROGEN_GRADIENT', {
+  ...DEFAULT_TOP_DOWN_SENSOR_CONFIG,
+  method: 'MULTI_RETURN_LIDAR',
+});
+const shadowMap = generateMockScoutMap(openField, 91, 'NITROGEN_GRADIENT', {
+  ...DEFAULT_TOP_DOWN_SENSOR_CONFIG,
+  method: 'SOLAR_SHADOW',
+});
+const lidarCompiled = compileScoutMapToFieldGrid(openField, lidarMap, 'FERTILIZER', 'STRICT_OBSTACLE');
+const shadowCompiled = compileScoutMapToFieldGrid(openField, shadowMap, 'FERTILIZER', 'STRICT_OBSTACLE');
+assert(
+  lidarCompiled.sensorRmseMeters < shadowCompiled.sensorRmseMeters,
+  'Field-wide LiDAR RMSE must be lower than Solar Shadow RMSE'
+);
+const lidarRun = runCoverageMission(lidarCompiled.grid, { algorithm: 'BOUSTROPHEDON_SWEEP', recordFrames: false });
+const shadowRun = runCoverageMission(shadowCompiled.grid, { algorithm: 'BOUSTROPHEDON_SWEEP', recordFrames: false });
+assert(
+  shadowRun.metrics.driftLossUnits > lidarRun.metrics.driftLossUnits,
+  'Higher CHM estimation error must increase nozzle-clearance drift loss'
+);
+console.log(
+  `[TEST 19] ✓ 4 Top-Down Height Sensors (LiDAR RMSE=${lidarCompiled.sensorRmseMeters}m vs Shadow=${shadowCompiled.sensorRmseMeters}m) & CHM drift coupling verified.`
+);
+
+// Test 20: Multi-Stage Crop Growth Progression (Day 0 -> Day 30 -> Day 60 -> Day 90)
+const day0 = compileScoutMapToFieldGrid(
+  openField,
+  generateMockScoutMap(openField, 42, 'NITROGEN_GRADIENT', DEFAULT_TOP_DOWN_SENSOR_CONFIG, 'DAY_0_BARE'),
+  'FERTILIZER',
+  'STRICT_OBSTACLE'
+);
+const day30 = compileScoutMapToFieldGrid(
+  openField,
+  generateMockScoutMap(openField, 42, 'NITROGEN_GRADIENT', DEFAULT_TOP_DOWN_SENSOR_CONFIG, 'DAY_30_SEEDLING'),
+  'FERTILIZER',
+  'STRICT_OBSTACLE'
+);
+const day90 = compileScoutMapToFieldGrid(
+  openField,
+  generateMockScoutMap(openField, 42, 'NITROGEN_GRADIENT', DEFAULT_TOP_DOWN_SENSOR_CONFIG, 'DAY_90_MATURE'),
+  'FERTILIZER',
+  'STRICT_OBSTACLE'
+);
+assert(
+  day0.heightSummary.avgChmMeters < day30.heightSummary.avgChmMeters &&
+    day30.heightSummary.avgChmMeters < day90.heightSummary.avgChmMeters,
+  'Crop CHM must grow monotonically from Day 0 -> Day 30 -> Day 90'
+);
+assert(
+  day90.totalChemicalLiters > day30.totalChemicalLiters,
+  'Mature Day 90 canopy must require more chemical than Day 30 seedling'
+);
+console.log(
+  `[TEST 20] ✓ Multi-Stage Crop Growth (Day 0 avg=${day0.heightSummary.avgChmMeters}m -> Day 30=${day30.heightSummary.avgChmMeters}m -> Day 90=${day90.heightSummary.avgChmMeters}m) verified.`
+);
+
+// Test 21: Wind-Drift Downwind Safety Buffer & Storm Auto-RTL
+const bufferedComp = compileScoutMapToFieldGrid(
+  openField,
+  orchardScout,
+  'PESTICIDE',
+  'STRICT_OBSTACLE',
+  { enabled: true, windDirection: 1, windStrength: 0.4 }
+);
+assert(bufferedComp.bufferedSafetyCells > 0, 'Downwind drift buffer must protect adjacent crop cells under strong wind');
+const stormAbortRes = runCoverageMission(openField, {
+  algorithm: 'PROPOSED_FLOW_STC_V3',
+  windConfig: { ...DEFAULT_WIND_CONFIG, ...WEATHER_PRESETS.RAIN_SQUALL, weatherPreset: 'RAIN_SQUALL', abortOnStorm: true },
+  recordFrames: false,
+});
+assert(
+  stormAbortRes.metrics.weatherAbortTriggered === true && stormAbortRes.metrics.makespanTicks < 80,
+  'Storm Auto-RTL must safely abort airborne fleet back to dock'
+);
+console.log(
+  `[TEST 21] ✓ Downwind Drift Buffer (${bufferedComp.bufferedSafetyCells} cells) & Storm Auto-RTL (aborted tick ${stormAbortRes.metrics.weatherAbortTick}) verified.`
+);
+
+// Test 22: Collaborative Multi-UAV Phase-1 Mapping (1 UAV vs 4 UAVs)
+const singleScoutPhase1 = runAutonomousScoutSurvey(rawScoutEnv, sensorScan, {
+  chemicalMode: 'FERTILIZER',
+  exclusionPolicy: 'STRICT_OBSTACLE',
+  sameDroneMode: true,
+  recordFrames: false,
+});
+const multiScoutPhase1 = runAutonomousScoutSurvey(rawScoutEnv, sensorScan, {
+  chemicalMode: 'FERTILIZER',
+  exclusionPolicy: 'STRICT_OBSTACLE',
+  sameDroneMode: false,
+  collaborativeScout: true,
+  fleetSize: 4,
+  recordFrames: false,
+});
+assert(
+  multiScoutPhase1.scoutFleetUsed === 4 &&
+    multiScoutPhase1.discoveredCount === TOTAL_CELLS &&
+    multiScoutPhase1.surveyTicks * 2.5 < singleScoutPhase1.surveyTicks,
+  '4-UAV collaborative Phase-1 mapping must scan all 1,600 cells >2.5x faster than 1-UAV scout'
+);
+console.log(
+  `[TEST 22] ✓ Collaborative 4-UAV Phase-1 Mapping (${multiScoutPhase1.surveyTicks}t vs 1-UAV ${singleScoutPhase1.surveyTicks}t) verified.`
+);
+
+// Test 23: Hardware Drone I/O Command Bridge (Scan Out -> Telemetry In -> Process -> Spray Out)
+const scanOut = exportAutonomousScanCommand(openField, 2, 12.0);
+assert(
+  scanOut.waypointCount > 8 && scanOut.mavlinkWaypoints.startsWith('QGC WPL 110'),
+  'Scan command export must generate valid QGC .plan & MAVLink survey waypoints'
+);
+const rawTelemetryJson = exportSampleDroneTelemetryJson(lidarMap);
+const ingested = parseIncomingDroneTelemetry(rawTelemetryJson);
+assert(ingested.length === TOTAL_CELLS, 'Ingested drone telemetry must parse all 1,600 samples');
+const processedIo = processIncomingDroneTelemetry(openField, ingested, {
+  chemicalMode: 'FERTILIZER',
+  exclusionPolicy: 'STRICT_OBSTACLE',
+});
+assert(
+  processedIo.ingestedSamplesCount === TOTAL_CELLS &&
+    ALL_ALGORITHMS.includes(processedIo.recommendation.recommended),
+  'Telemetry processing must reconstruct FieldGrid and select a valid optimal algorithm'
+);
+const sprayRunIo = runCoverageMission(processedIo.operationalGrid, {
+  algorithm: processedIo.recommendation.recommended,
+  recordFrames: false,
+});
+assert(sprayRunIo.metrics.isComplete, 'Processed drone I/O mission must achieve 100% coverage');
+const dispatchBundle = buildSprayDispatchBundle(processedIo.operationalGrid, sprayRunIo);
+assert(
+  dispatchBundle.uavMissions.length === 4 &&
+    dispatchBundle.uavMissions[0].mavlinkWaypoints.startsWith('QGC WPL 110'),
+  'Spray dispatch bundle must export QGC + MAVLink commands for all active UAVs'
+);
+console.log(
+  `[TEST 23] ✓ Drone I/O Command Bridge (Scan ${scanOut.waypointCount} WPs -> Ingest ${ingested.length} pts -> Process ${processedIo.recommendation.recommended} -> Spray Bundle) verified.`
 );
 
 console.log('\n================================================================');

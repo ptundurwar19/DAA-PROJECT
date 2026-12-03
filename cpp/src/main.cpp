@@ -328,6 +328,13 @@ static void runCompareJson(const std::string& topo,
               << "\"avgHotspotLatency\":" << m.avgHotspotLatency << ","
               << "\"sortiesCount\":" << m.sortiesCount << ","
               << "\"makespanTicks\":" << m.makespanTicks << ","
+              << "\"flightTimeSec\":" << m.flightTimeSec << ","
+              << "\"batteryChargeTimeSec\":" << m.batteryChargeTimeSec << ","
+              << "\"tankRefillTimeSec\":" << m.tankRefillTimeSec << ","
+              << "\"hoverWaitTimeSec\":" << m.hoverWaitTimeSec << ","
+              << "\"totalMissionTimeSec\":" << m.totalMissionTimeSec << ","
+              << "\"totalChargeTicks\":" << m.totalChargeTicks << ","
+              << "\"totalRefillTicks\":" << m.totalRefillTicks << ","
               << "\"conflictsResolved\":" << m.conflictsResolved << ","
               << "\"computeTimeMs\":" << m.computeTimeMs << ","
               << "\"isComplete\":" << (m.isComplete ? "true" : "false")

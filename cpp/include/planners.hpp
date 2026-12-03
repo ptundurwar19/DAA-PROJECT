@@ -1298,6 +1298,13 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
     double tank;
     Status status;
     int rechargeLeft = 0;
+    int batteryTicksLeft = 0;
+    int refillTicksLeft = 0;
+    int primeTicksLeft = 0;
+    double chargeStepPerTick = 0.0;
+    double refillStepPerTick = 0.0;
+    int chargeTicksSpent = 0;
+    int refillTicksSpent = 0;
     int targetDock = 0;
     int steps = 0;
     int turns = 0;
@@ -1433,8 +1440,16 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       u.battery = std::max(0.0, u.battery - cfg.hoverEnergy);
     } else {
       dockPadOccupied[u.targetDock]++;
+      double battUsed = std::max(0.0, cfg.batteryCapacity - u.battery);
+      double tankUsed = std::max(0.0, static_cast<double>(cfg.tankCapacity) - u.tank);
+      DockServiceBreakdown svc = computeDockServiceBreakdown(battUsed, tankUsed, cfg);
       u.status = RECHARGING;
-      u.rechargeLeft = cfg.rechargeTicks;
+      u.batteryTicksLeft = svc.batteryTicks;
+      u.refillTicksLeft = svc.refillTicks;
+      u.primeTicksLeft = svc.primeTicks;
+      u.rechargeLeft = svc.totalServiceTicks;
+      u.chargeStepPerTick = svc.batteryTicks > 0 ? battUsed / svc.batteryTicks : 0.0;
+      u.refillStepPerTick = svc.refillTicks > 0 ? tankUsed / svc.refillTicks : 0.0;
     }
   };
 
@@ -1469,6 +1484,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       }
     }
 
+    int expectedDockTicks = computeExpectedDockServiceTicks(cfg);
     std::array<int, 4> dockPadOccupied = {{0, 0, 0, 0}};
     std::array<std::vector<std::pair<int, int>>, 4> dockIntervals;
     for (const auto& u : uavs) {
@@ -1477,7 +1493,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
         dockIntervals[u.targetDock].push_back({tick, tick + std::max(1, u.rechargeLeft)});
       } else if (u.status == RETURNING) {
         int eta = tick + static_cast<int>(u.plannedPath.size());
-        dockIntervals[u.targetDock].push_back({eta, eta + cfg.rechargeTicks});
+        dockIntervals[u.targetDock].push_back({eta, eta + expectedDockTicks});
       }
     }
 
@@ -1492,10 +1508,41 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
       if (u.status == COMPLETED || u.status == FAULTED) continue;
 
       if (u.status == RECHARGING) {
-        u.rechargeLeft--;
+        if (cfg.sequentialDockService) {
+          if (u.batteryTicksLeft > 0) {
+            u.batteryTicksLeft--;
+            u.chargeTicksSpent++;
+            u.battery = std::min(cfg.batteryCapacity, u.battery + u.chargeStepPerTick);
+          } else if (u.refillTicksLeft > 0) {
+            u.refillTicksLeft--;
+            u.refillTicksSpent++;
+            u.tank = std::min(static_cast<double>(cfg.tankCapacity), u.tank + u.refillStepPerTick);
+          } else if (u.primeTicksLeft > 0) {
+            u.primeTicksLeft--;
+          }
+        } else {
+          if (u.batteryTicksLeft > 0 || u.refillTicksLeft > 0) {
+            if (u.batteryTicksLeft > 0) {
+              u.batteryTicksLeft--;
+              u.chargeTicksSpent++;
+              u.battery = std::min(cfg.batteryCapacity, u.battery + u.chargeStepPerTick);
+            }
+            if (u.refillTicksLeft > 0) {
+              u.refillTicksLeft--;
+              u.refillTicksSpent++;
+              u.tank = std::min(static_cast<double>(cfg.tankCapacity), u.tank + u.refillStepPerTick);
+            }
+          } else if (u.primeTicksLeft > 0) {
+            u.primeTicksLeft--;
+          }
+        }
+        u.rechargeLeft = std::max(0, u.rechargeLeft - 1);
         if (u.rechargeLeft <= 0) {
           u.battery = cfg.batteryCapacity;
           u.tank = cfg.tankCapacity;
+          u.batteryTicksLeft = 0;
+          u.refillTicksLeft = 0;
+          u.primeTicksLeft = 0;
           u.sorties++;
           u.status = COVERING;
           u.plannedPath.clear();
@@ -1513,7 +1560,7 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
           if (rp.size() > 1) {
             u.plannedPath.assign(rp.begin() + 1, rp.end());
             int eta = tick + static_cast<int>(u.plannedPath.size());
-            dockIntervals[u.targetDock].push_back({eta, eta + cfg.rechargeTicks});
+            dockIntervals[u.targetDock].push_back({eta, eta + expectedDockTicks});
           } else {
             u.status = COMPLETED;
             if (!grid.isDockZone(u.x, u.y)) reservedNext.insert(FieldGrid::index(u.x, u.y));
@@ -1768,7 +1815,14 @@ inline MissionMetrics runCoverageMission(const FieldGrid& sourceGrid, const Miss
     m.totalTurns90 += u.turns;
     m.sortiesCount += u.sorties;
     m.hoverWaitTicks += u.hoverTicks;
+    m.totalChargeTicks += u.chargeTicksSpent;
+    m.totalRefillTicks += u.refillTicksSpent;
   }
+  m.flightTimeSec = m.totalSteps * cfg.secondsPerTick;
+  m.batteryChargeTimeSec = m.totalChargeTicks * cfg.secondsPerTick;
+  m.tankRefillTimeSec = m.totalRefillTicks * cfg.secondsPerTick;
+  m.hoverWaitTimeSec = m.hoverWaitTicks * cfg.secondsPerTick;
+  m.totalMissionTimeSec = m.makespanTicks * cfg.secondsPerTick;
   m.revisitPercent = m.totalSteps > 0 ? (100.0 * revisits / m.totalSteps) : 0.0;
   return m;
 }

@@ -12,6 +12,7 @@ import { findBestDockPathAStar } from '../simulation/astar';
 import {
   EnergyConfig,
   HEADING_DELTAS,
+  Heading,
   UAVSnapshot,
   UAV_COLORS,
   WEATHER_PRESETS,
@@ -34,6 +35,14 @@ interface CanvasFieldProps {
   brushShape?: BrushShape;
   showElevationOverlay?: boolean;
   scoutMap?: FieldScoutMap | null;
+  scoutSurveyOverlay?: {
+    position: Coordinates;
+    heading: Heading;
+    uavPositions?: { id: number; position: Coordinates; heading: Heading }[];
+    swathRadius: number;
+    discoveredMask: Uint8Array;
+  } | null;
+  transectRowY?: number | null;
   highlightPath?: Coordinates[] | null;
   uavs?: UAVSnapshot[];
   trails?: Coordinates[][];
@@ -231,6 +240,8 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
   brushShape = '1x1',
   showElevationOverlay = false,
   scoutMap = null,
+  scoutSurveyOverlay = null,
+  transectRowY = null,
   highlightPath,
   uavs = [],
   trails = [],
@@ -871,6 +882,61 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
       }
     }
 
+    // 8b. Phase 1 Autonomous Scout LiDAR Swath & Progressive Map Discovery (1-4 Scout UAVs)
+    if (scoutSurveyOverlay) {
+      const { position, uavPositions, swathRadius, discoveredMask } = scoutSurveyOverlay;
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.56)';
+      for (let y = 0; y < grid.height; y++) {
+        for (let x = 0; x < grid.width; x++) {
+          if (discoveredMask[y * grid.width + x] === 0) {
+            ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+          }
+        }
+      }
+      const scouts = uavPositions && uavPositions.length > 0
+        ? uavPositions
+        : [{ id: 0, position, heading: scoutSurveyOverlay.heading }];
+      const swSize = (swathRadius * 2 + 1) * cellSize;
+      for (const sc of scouts) {
+        const swX = (sc.position.x - swathRadius) * cellSize;
+        const swY = (sc.position.y - swathRadius) * cellSize;
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.20)';
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.fillRect(swX, swY, swSize, swSize);
+        ctx.strokeRect(swX + 1, swY + 1, swSize - 2, swSize - 2);
+
+        const scx = (sc.position.x + 0.5) * cellSize;
+        const scy = (sc.position.y + 0.5) * cellSize;
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(scx, scy, cellSize * 0.44, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e0f2fe';
+        ctx.font = `bold ${Math.max(8, Math.round(cellSize * 0.38))}px 'JetBrains Mono', monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`S${sc.id + 1}`, scx, scy);
+      }
+    }
+
+    // 8c. 2D Cross-Section Slice Indicator Line
+    if (!compact && transectRowY !== null && transectRowY >= 0 && transectRowY < grid.height) {
+      const sy = (transectRowY + 0.5) * cellSize;
+      ctx.save();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, sy);
+      ctx.lineTo(grid.width * cellSize, sy);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // 9. Hover / Dock Relocation / Brush Footprint / Stroke Preview
     if (!compact && dockPreviewCenter) {
       const { cx, cy, valid, dockIdx } = dockPreviewCenter;
@@ -954,6 +1020,8 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
     sectorOwner,
     bottleneckIndices,
     compact,
+    scoutSurveyOverlay,
+    transectRowY,
   ]);
 
   useEffect(() => {
@@ -1417,10 +1485,30 @@ export const CanvasField: React.FC<CanvasFieldProps> = ({
             )}
 
             {hoveredScout && (
-              <span className="text-emerald-300">NDVI:{hoveredScout.ndvi.toFixed(2)}</span>
+              <>
+                <span className="text-emerald-300">NDVI:{hoveredScout.ndvi.toFixed(2)}</span>
+                <span className="text-cyan-300">
+                  CHM:{hoveredScout.chmMeters.toFixed(2)}m (DSM {hoveredScout.dsmMeters.toFixed(1)} - DTM {hoveredScout.dtmMeters.toFixed(1)})
+                </span>
+                <span className="text-amber-300">
+                  Z_spray:{hoveredScout.flightClearanceMeters.toFixed(1)}m
+                </span>
+                {hoveredScout.sensorMethod === 'MULTI_RETURN_LIDAR' && hoveredScout.lidarDeltaNs !== undefined && (
+                  <span className="text-sky-200">Δt:{hoveredScout.lidarDeltaNs.toFixed(1)}ns</span>
+                )}
+                {hoveredScout.sensorMethod === 'RGB_SFM_PARALLAX' && hoveredScout.sfmDisparityPx !== undefined && (
+                  <span className="text-sky-200">Δpx:{hoveredScout.sfmDisparityPx.toFixed(0)}px</span>
+                )}
+                {hoveredScout.sensorMethod === 'DAY0_DTM_TOF' && (
+                  <span className="text-sky-200">ToF:{hoveredScout.tofRangeMeters.toFixed(1)}m</span>
+                )}
+                {hoveredScout.sensorMethod === 'SOLAR_SHADOW' && hoveredScout.shadowLengthMeters !== undefined && (
+                  <span className="text-sky-200">L_shad:{hoveredScout.shadowLengthMeters.toFixed(2)}m</span>
+                )}
+              </>
             )}
             <span className="text-sky-300">
-              z:{hoveredElev * 3}m{hoveredCanopy > 0 ? ` (+${hoveredCanopy}m canopy)` : ''}
+              DTM:{(hoveredElev * 1.5).toFixed(1)}m{hoveredCanopy > 0 ? ` (Tier ${hoveredCanopy})` : ''}
             </span>
           </div>
         )}

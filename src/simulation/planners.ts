@@ -39,6 +39,7 @@ import {
   BenchmarkComparisonRow,
   DEFAULT_ENERGY_CONFIG,
   DEFAULT_WIND_CONFIG,
+  DockServicePhase,
   EnergyBreakdown,
   EnergyConfig,
   FleetSize,
@@ -53,6 +54,8 @@ import {
   UAV_COLORS,
   UavCommand,
   WindConfig,
+  computeDockServiceBreakdown,
+  computeExpectedDockServiceTicks,
   computeStepEnergyBreakdown,
   countTurns90,
   windMoveMultiplier,
@@ -70,7 +73,15 @@ interface UAVRuntime {
   battery: number;
   tank: number;
   status: UAVStatus;
+  dockServicePhase: DockServicePhase;
   rechargeTicksLeft: number;
+  batteryTicksLeft: number;
+  refillTicksLeft: number;
+  primeTicksLeft: number;
+  chargeStepPerTick: number;
+  refillStepPerTick: number;
+  chargeTicksSpent: number;
+  refillTicksSpent: number;
   targetDock: number;
   stepsTaken: number;
   turns90: number;
@@ -185,7 +196,15 @@ export function runCoverageMission(
       battery: energyConfig.batteryCapacity,
       tank: energyConfig.tankCapacity,
       status: totalCropCells === 0 ? 'COMPLETED' : 'COVERING',
+      dockServicePhase: 'NONE',
       rechargeTicksLeft: 0,
+      batteryTicksLeft: 0,
+      refillTicksLeft: 0,
+      primeTicksLeft: 0,
+      chargeStepPerTick: 0,
+      refillStepPerTick: 0,
+      chargeTicksSpent: 0,
+      refillTicksSpent: 0,
       targetDock: dockIdx,
       stepsTaken: 0,
       turns90: 0,
@@ -209,6 +228,8 @@ export function runCoverageMission(
   let hotspotSprayedCount = 0;
   let sprayDispensedUnits = 0;
   let driftLossUnits = 0;
+  let weatherAbortTriggered = false;
+  let weatherAbortTick: number | undefined = undefined;
   const energyBreakdown: EnergyBreakdown = {
     move: 0,
     wind: 0,
@@ -293,14 +314,21 @@ export function runCoverageMission(
         activeWind.windStrength > 0 &&
         (heading & 1) !== (activeWind.windDirection & 1);
       const weatherDriftMult = activeWind.driftMult ?? 1.0;
-      const canopyExposureMult = 1 + grid.getCanopyHeightByIndex(idx) * 0.12;
+      const chmMeters = grid.getChmMetersByIndex(idx);
+      const chmErr = Math.abs(grid.getChmErrorByIndex(idx));
+      const canopyExposureMult =
+        1 + (chmMeters > 0 ? chmMeters * 0.06 : grid.getCanopyHeightByIndex(idx) * 0.12);
+      const nozzleClearanceMismatch = chmErr * 0.08;
       const baseWindFrac =
         activeWind.windStrength > 0
           ? activeWind.windStrength * (isCrosswind ? 0.08 : 0.24)
           : weatherDriftMult > 1.0
           ? 0.04 * (weatherDriftMult - 1.0)
           : 0;
-      const driftFrac = Math.min(0.45, baseWindFrac * weatherDriftMult * canopyExposureMult);
+      const driftFrac = Math.min(
+        0.5,
+        baseWindFrac * weatherDriftMult * canopyExposureMult + nozzleClearanceMismatch
+      );
       driftLossUnits += stepStats.demand * driftFrac;
 
       if (grid.getPriorityByIndex(idx) > 1) {
@@ -321,13 +349,29 @@ export function runCoverageMission(
     if (dockPadOccupied[uav.targetDock] >= energyConfig.dockPadCapacity) {
       const hoverCost = energyConfig.hoverEnergy * (activeWind.hoverMult ?? 1.0);
       uav.hoverWaitTicks++;
+      uav.dockServicePhase = 'WAITING_PAD';
       uav.energyConsumed += hoverCost;
       uav.battery = Math.max(0, uav.battery - hoverCost);
       energyBreakdown.hover += hoverCost;
     } else {
       dockPadOccupied[uav.targetDock]++;
+      const battUsed = Math.max(0, energyConfig.batteryCapacity - uav.battery);
+      const tankUsed = Math.max(0, energyConfig.tankCapacity - uav.tank);
+      const svc = computeDockServiceBreakdown(battUsed, tankUsed, energyConfig);
       uav.status = 'RECHARGING';
-      uav.rechargeTicksLeft = energyConfig.rechargeTicks;
+      uav.batteryTicksLeft = svc.batteryTicks;
+      uav.refillTicksLeft = svc.refillTicks;
+      uav.primeTicksLeft = svc.primeTicks;
+      uav.rechargeTicksLeft = svc.totalServiceTicks;
+      uav.chargeStepPerTick = svc.batteryTicks > 0 ? battUsed / svc.batteryTicks : 0;
+      uav.refillStepPerTick = svc.refillTicks > 0 ? tankUsed / svc.refillTicks : 0;
+      uav.dockServicePhase =
+        svc.batteryTicks > 0 &&
+        (energyConfig.dockServiceSequence === 'SEQUENTIAL' || svc.batteryTicks > svc.refillTicks)
+          ? 'CHARGING_BATTERY'
+          : svc.refillTicks > 0
+          ? 'REFILLING_TANK'
+          : 'TURNAROUND';
     }
   };
 
@@ -348,6 +392,22 @@ export function runCoverageMission(
       };
       dockOracle = new DockEnergyOracle(grid, energyConfig, activeWind);
       replanSurvivingTours();
+    }
+
+    // 1b. Dynamic Storm Weather Safety Abort -> Fleet-wide RTL
+    if (
+      activeWind.abortOnStorm &&
+      !weatherAbortTriggered &&
+      activeWind.windStrength >= 0.45
+    ) {
+      weatherAbortTriggered = true;
+      weatherAbortTick = tick;
+      for (const u of uavs) {
+        if (u.status === 'COVERING' || u.status === 'HOLDING') {
+          u.status = 'RETURNING';
+          u.plannedPath = [];
+        }
+      }
     }
 
     // 2. Dynamic UAV Fault Injection (Zero-restart dynamic re-partitioning)
@@ -435,6 +495,7 @@ export function runCoverageMission(
     }
 
     // Track dock pad occupancy & conflict-free scheduled recharge intervals (Unit IV)
+    const expectedDockTicks = computeExpectedDockServiceTicks(energyConfig);
     const dockIntervals: [number, number][][] = [[], [], [], []];
     const dockPadOccupied = [0, 0, 0, 0];
     for (const u of uavs) {
@@ -443,7 +504,7 @@ export function runCoverageMission(
         dockIntervals[u.targetDock].push([tick, tick + Math.max(1, u.rechargeTicksLeft)]);
       } else if (u.status === 'RETURNING') {
         const eta = tick + u.plannedPath.length;
-        dockIntervals[u.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
+        dockIntervals[u.targetDock].push([eta, eta + expectedDockTicks]);
       }
     }
 
@@ -466,10 +527,62 @@ export function runCoverageMission(
       }
 
       if (uav.status === 'RECHARGING') {
-        uav.rechargeTicksLeft--;
+        if (weatherAbortTriggered) {
+          uav.status = 'COMPLETED';
+          uav.dockServicePhase = 'NONE';
+          continue;
+        }
+        const seq = energyConfig.dockServiceSequence ?? 'PARALLEL';
+        if (seq === 'SEQUENTIAL') {
+          if (uav.batteryTicksLeft > 0) {
+            uav.batteryTicksLeft--;
+            uav.chargeTicksSpent++;
+            uav.battery = Math.min(energyConfig.batteryCapacity, uav.battery + uav.chargeStepPerTick);
+            uav.dockServicePhase = 'CHARGING_BATTERY';
+          } else if (uav.refillTicksLeft > 0) {
+            uav.refillTicksLeft--;
+            uav.refillTicksSpent++;
+            uav.tank = Math.min(energyConfig.tankCapacity, uav.tank + uav.refillStepPerTick);
+            uav.dockServicePhase = 'REFILLING_TANK';
+          } else if (uav.primeTicksLeft > 0) {
+            uav.primeTicksLeft--;
+            uav.dockServicePhase = 'TURNAROUND';
+          }
+        } else {
+          // PARALLEL: battery charge/swap and liquid pump run concurrently, followed by hose prime turnaround
+          if (uav.batteryTicksLeft > 0 || uav.refillTicksLeft > 0) {
+            if (uav.batteryTicksLeft > 0) {
+              uav.batteryTicksLeft--;
+              uav.chargeTicksSpent++;
+              uav.battery = Math.min(energyConfig.batteryCapacity, uav.battery + uav.chargeStepPerTick);
+            }
+            if (uav.refillTicksLeft > 0) {
+              uav.refillTicksLeft--;
+              uav.refillTicksSpent++;
+              uav.tank = Math.min(energyConfig.tankCapacity, uav.tank + uav.refillStepPerTick);
+            }
+            uav.dockServicePhase =
+              uav.refillTicksLeft >= uav.batteryTicksLeft && uav.refillTicksLeft > 0
+                ? 'REFILLING_TANK'
+                : uav.batteryTicksLeft > 0
+                ? 'CHARGING_BATTERY'
+                : uav.primeTicksLeft > 0
+                ? 'TURNAROUND'
+                : 'NONE';
+          } else if (uav.primeTicksLeft > 0) {
+            uav.primeTicksLeft--;
+            uav.dockServicePhase = 'TURNAROUND';
+          }
+        }
+
+        uav.rechargeTicksLeft = Math.max(0, uav.rechargeTicksLeft - 1);
         if (uav.rechargeTicksLeft <= 0) {
           uav.battery = energyConfig.batteryCapacity;
           uav.tank = energyConfig.tankCapacity;
+          uav.batteryTicksLeft = 0;
+          uav.refillTicksLeft = 0;
+          uav.primeTicksLeft = 0;
+          uav.dockServicePhase = 'NONE';
           uav.sorties++;
           uav.status = 'COVERING';
           uav.plannedPath = [];
@@ -484,14 +597,18 @@ export function runCoverageMission(
       if (uav.status === 'RETURNING') {
         if (uav.plannedPath.length === 0) {
           if (grid.getCell(uav.x, uav.y) === CellType.DOCKING_HUB) {
-            tryEnterDockRecharge(uav, dockPadOccupied);
+            if (weatherAbortTriggered) {
+              uav.status = 'COMPLETED';
+            } else {
+              tryEnterDockRecharge(uav, dockPadOccupied);
+            }
             continue;
           }
           const rp = computeReturnPath(grid, uav, algorithm, energyConfig, activeWind, dockIntervals, tick);
           if (rp.length > 1) {
             uav.plannedPath = rp.slice(1);
             const eta = tick + uav.plannedPath.length;
-            dockIntervals[uav.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
+            dockIntervals[uav.targetDock].push([eta, eta + expectedDockTicks]);
           } else {
             uav.status = 'COMPLETED';
             if (!grid.isDockZone(uav.x, uav.y)) {
@@ -529,7 +646,11 @@ export function runCoverageMission(
 
         if (uav.plannedPath.length === 0 || grid.getCell(uav.x, uav.y) === CellType.DOCKING_HUB) {
           uav.plannedPath = [];
-          tryEnterDockRecharge(uav, dockPadOccupied);
+          if (weatherAbortTriggered && grid.getCell(uav.x, uav.y) === CellType.DOCKING_HUB) {
+            uav.status = 'COMPLETED';
+          } else {
+            tryEnterDockRecharge(uav, dockPadOccupied);
+          }
         }
         continue;
       }
@@ -547,7 +668,7 @@ export function runCoverageMission(
           uav.status = 'RETURNING';
           uav.plannedPath = rp.slice(1);
           const eta = tick + uav.plannedPath.length;
-          dockIntervals[uav.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
+          dockIntervals[uav.targetDock].push([eta, eta + expectedDockTicks]);
           const firstStep = uav.plannedPath.shift()!;
           const firstIdx = grid.getIndex(firstStep.x, firstStep.y);
           if (!grid.isDockZone(firstStep.x, firstStep.y) && reservedNextCell.has(firstIdx)) {
@@ -642,7 +763,7 @@ export function runCoverageMission(
           uav.status = 'RETURNING';
           uav.plannedPath = rp.slice(1);
           const eta = tick + uav.plannedPath.length;
-          dockIntervals[uav.targetDock].push([eta, eta + energyConfig.rechargeTicks]);
+          dockIntervals[uav.targetDock].push([eta, eta + expectedDockTicks]);
           if (!grid.isDockZone(uav.x, uav.y)) {
             reservedNextCell.add(grid.getIndex(uav.x, uav.y));
           }
@@ -708,6 +829,14 @@ export function runCoverageMission(
   const totalTurns90 = uavs.reduce((sum, u) => sum + u.turns90, 0);
   const sortiesCount = uavs.reduce((sum, u) => sum + u.sorties, 0);
   const hoverWaitTicks = uavs.reduce((sum, u) => sum + u.hoverWaitTicks, 0);
+  const totalChargeTicks = uavs.reduce((sum, u) => sum + u.chargeTicksSpent, 0);
+  const totalRefillTicks = uavs.reduce((sum, u) => sum + u.refillTicksSpent, 0);
+  const secPerTick = energyConfig.secondsPerTick ?? 2.0;
+  const flightTimeSec = Number((totalSteps * secPerTick).toFixed(1));
+  const batteryChargeTimeSec = Number((totalChargeTicks * secPerTick).toFixed(1));
+  const tankRefillTimeSec = Number((totalRefillTicks * secPerTick).toFixed(1));
+  const hoverWaitTimeSec = Number((hoverWaitTicks * secPerTick).toFixed(1));
+  const totalMissionTimeSec = Number((tick * secPerTick).toFixed(1));
   const computeTimeMs = performance.now() - startTime;
   const sprayEfficiencyPercent =
     sprayDispensedUnits > 0
@@ -736,9 +865,18 @@ export function runCoverageMission(
       avgHotspotLatency: hotspotSprayedCount > 0 ? hotspotLatencySum / hotspotSprayedCount : 0,
       sortiesCount,
       makespanTicks: tick,
+      flightTimeSec,
+      batteryChargeTimeSec,
+      tankRefillTimeSec,
+      hoverWaitTimeSec,
+      totalMissionTimeSec,
+      totalChargeTicks,
+      totalRefillTicks,
       conflictsResolved,
       computeTimeMs,
       isComplete: coveredCropCells >= totalCropCells,
+      weatherAbortTriggered,
+      weatherAbortTick,
     },
     frames,
     fullTrails: uavs.map((u) => u.fullTrail),
@@ -1206,6 +1344,10 @@ function snapshotUAV(
     tank: uav.tank,
     maxTank: energyConfig.tankCapacity,
     status: uav.status,
+    dockServicePhase: uav.dockServicePhase,
+    rechargeTicksLeft: uav.rechargeTicksLeft,
+    batteryServiceTicks: uav.batteryTicksLeft,
+    tankRefillTicks: uav.refillTicksLeft,
     stepsTaken: uav.stepsTaken,
     turns90: uav.turns90,
     cellsSprayed: uav.cellsSprayed,

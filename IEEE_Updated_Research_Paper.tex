@@ -1,0 +1,320 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\begin{document}
+
+\title{\fontsize{19}{22}\selectfont Energy-Aware, Refill-Constrained Multi-UAV Coverage Path Planning for Indian Precision Agriculture}
+
+\author{\IEEEauthorblockN{Prashant Mandale}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering}\\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India\\
+prashant.mandale@vit.edu}
+\and
+\IEEEauthorblockN{Krishna M. Tapdiya}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering}\\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India\\
+krishna.tapdiya24@vit.edu}
+\and
+\IEEEauthorblockN{Paras D. Tundurwar}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering}\\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India\\
+paras.tundurwar242@vit.edu}
+\and
+\IEEEauthorblockN{Riddhesh A. Ture}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering}\\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India\\
+riddhesh.ture241@vit.edu}
+\and
+\IEEEauthorblockN{Chetan P. Thakur}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering}\\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India\\
+chetan.thakur24@vit.edu}}
+
+\maketitle
+
+\begin{abstract}
+Agricultural unmanned aerial vehicles (UAVs) in India are scaling rapidly under the Namo Drone Didi initiative and liquid nano-fertilizer programs, yet commercial platforms isolate aerial mapping from spraying, rely on flat manual sweeps, and ignore shared-depot refill queuing on smallholder farms. This paper presents an end-to-end algorithmic evaluation and mission-planning framework for Energy-Aware, Refill-Constrained Multi-UAV Coverage Path Planning (E-CPP) implemented across dual TypeScript/React~19 and ISO~C++14 runtimes. First, we model four nadir (top-down) crop and tree height estimation methods---Multi-Return LiDAR, Overlapping RGB Structure-from-Motion (SfM) parallax, Day-0 bare-earth $\mathrm{DTM}_0$ plus downward Time-of-Flight (ToF), and solar shadow inversion---and couple Canopy Height Model ($\mathrm{CHM}=\mathrm{DSM}-\mathrm{DTM}$) estimation error directly into droplet drift and terrain-following clearance. Second, we implement a two-phase autonomous Sense--Map--Optimize--Spray pipeline supporting single-drone payload refit, collaborative multi-UAV survey partitioning ($3.4\times$ faster mapping), and a four-stage hardware Drone I/O Command Bridge (\texttt{.plan}/MAVLink). Third, we replace idealized constant dock delays with state-proportional battery charging/swapping and chemical tank refill timing under shared Single-Dock (1-Dock) contention. Formulated as an Integer Linear Program (ILP) proved NP-complete via Grid Hamiltonian Cycle reduction, we evaluate six deterministic solvers---Greedy Baseline, Boustrophedon Sweep, A* Backtrack, DP Held-Karp, Proposed Flow-STC, and TSP 2-Opt VRA---across 450 multi-seed simulations and an 8-farm dataset suite (48 runs) with 100.0\% enforced coverage. Proposed Flow-STC cuts 1-Dock 3-UAV energy by 22.5\% and hover-wait queues by 74.1\%, while a 3-algorithm portfolio captures 99.93\% of oracle performance across all eight farm datasets.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Canopy height model, coverage path planning, dynamic programming, Indian agritech, MAVLink, maximum flow, multi-UAV systems, precision agriculture.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Precision agriculture relies on variable-rate application (VRA) of fertilizers, pesticides, and herbicides to sustain crop yield while minimizing water waste, chemical runoff, and input expenditure. In India, government-backed mechanization through the \emph{Namo Drone Didi} scheme (outlay INR~1,261~Crore targeting 15,000 Women Self-Help Groups with 80\% subsidy) and liquid \emph{Nano Urea}/\emph{Nano DAP} programs has accelerated aerial spraying~\cite{b17,b18}. Field trials report up to 90\% carrier-water savings, 30--50\% lower chemical usage, and 7--8~min coverage per acre compared to manual knapsack spraying~\cite{b19}. However, Indian farms are predominantly fragmented ($<2$~ha), cluttered with utility poles, wells, bunds, and scattered trees, and operated from a shared Single-Dock charging and refill station~\cite{b20,b21}.
+
+Classical coverage path planning (CPP) benchmarks assume uniform step costs, flat grids, unlimited endurance, and pre-known obstacle maps. Real agricultural UAV deployment invalidates those assumptions across five coupled axes: (1)~\emph{top-down height sensing}, because side-view cameras are occluded inside dense rows, requiring nadir Canopy Height Model ($\mathrm{CHM}=\mathrm{DSM}-\mathrm{DTM}$) extraction~\cite{b22,b23}; (2)~\emph{coupled flight physics}, combining anisotropic wind drift, $90^\circ$ yaw turns, terrain climb, and decreasing liquid payload mass; (3)~\emph{end-to-end automation}, bridging raw sensor scans, prescription compilation (fertilizer, pesticide, weedicide), solver selection, and autopilot command dispatch; (4)~\emph{realistic dock servicing}, modeling separate battery charge/swap and chemical tank pump times alongside Single-Dock multi-UAV hover contention; and (5)~\emph{terrain-driven solver diversity}, where no single heuristic dominates every farm geometry.
+
+To address these gaps, this paper makes five contributions: (1)~an Indian agri-drone ecosystem gap analysis paired with a unified ILP formulation proved NP-complete via Grid Hamiltonian Cycle reduction~\cite{b7}; (2)~four top-down CHM estimators (LiDAR, RGB SfM, Day-0 $\mathrm{DTM}_0$+ToF, Solar Shadow), 2D transect profiling, and Day-0 to Day-90 crop growth stages; (3)~an autonomous Sense--Map--Optimize--Spray pipeline supporting 1-UAV same-drone refit, 4-UAV collaborative mapping, and a 4-stage MAVLink/QGroundControl I/O Bridge; (4)~separated battery charging/hot-swap and chemical refill physics paired with an $O(1)$ Reverse-Dijkstra return-to-launch (RTL) oracle and Conflict-Free Dock Interval Scheduler; and (5)~empirical evaluation across 450 multi-seed runs and 8 diverse farm datasets (plus CSV/ASCII-DEM importers), showing that a 3-algorithm portfolio captures 99.93\% of oracle performance.
+
+\section{Related Work and Indian Ecosystem Analysis}
+\subsection{Foundational and Recent UAV Coverage Literature}
+Choset~\cite{b1} introduced Boustrophedon Cellular Decomposition (BCD) to slice obstacle-punctured spaces into monotone sweep regions. Gabriely and Rimon~\cite{b2} proposed Spanning Tree Coverage (STC) over $2\times 2$ mega-cells in $O(|\mathcal{V}|)$ time, which Hazon and Kaminka~\cite{b3} extended to fault-tolerant Multi-Robot STC (MSTC). Kapoutsis et~al.~\cite{b4} developed DARP to partition obstacle grids into connected, balanced sectors. Because Euclidean distance underestimates multi-rotor drain, Di~Franco and Buttazzo~\cite{b5} modeled turn deceleration and online RTL thresholds, while Golden and Wong~\cite{b6} formalized capacitated arc routing with finite payload refills. Recent studies (2018--2025) incorporated real quadrotor turn/energy weights~\cite{b8,b11}, wind-aware QGC sweep angles~\cite{b9}, 3D terrain-wind coupling~\cite{b16}, multi-region MCR allocation~\cite{b14}, and deep reinforcement learning (DRL) under return and payload constraints~\cite{b12,b15}. In India, ICAR-CIAE evaluated electrostatic spraying deposition, while IIT/NIT groups explored evolutionary routing and IoT-triggered UAV dispatch~\cite{b24}. However, prior works treat height estimation, dock refill queues, and multi-paradigm solver selection in isolation.
+
+\subsection{Indian Agri-Drone Startups, Global Benchmarks, and Gaps}
+Commercial adoption in India spans hardware spraying startups, spectral analytics firms, and global heavy-lift benchmarks. \emph{Garuda Aerospace} (Kisan Agri Drone), \emph{IoTechWorld Avigation} (Agribot, IFFCO partner), \emph{Marut Drones} (AG~365 multi-utility sprayer/spreader), \emph{Thanos Technologies} (Syena H10i/H16), \emph{Dhaksha Unmanned Systems} (DH-Agrigator-E10), and \emph{General Aeronautics} (Krishak VRA) focus on 10--16~L DGCA-certified platforms suited to narrow rural paths and 7--8~min/acre spraying~\cite{b19,b21}. Under $40^\circ\mathrm{C}$ ambient summers and heavy liquid payloads, LiPo endurance drops to 10--15~min, forcing mobile hot-swap battery banks while lacking algorithmic recharge-refill interval scheduling. Conversely, mapping firms such as \emph{BharatRohan} (CropAssure hyperspectral), \emph{Skylark Drones}, and \emph{Asteria Aerospace} generate high-resolution NDVI stress maps, yet NDVI alone cannot disambiguate nitrogen stress, blight, or weeds without ground-truthing and does not automatically compile obstacle-aware multi-UAV spray routes. Global benchmarks like \emph{DJI Agras T40/T50} (40--50~L payload, phased-array radar, binocular vision) deliver high throughput on large contiguous blocks~\cite{b21}, but are oversized for fragmented $<2$~ha Indian holdings and rely on closed proprietary planning. Table~\ref{tab:startups} summarizes these gaps.
+
+\begin{table}[t]
+\centering
+\caption{Comparison of Indian and Global Agri-Drone Platforms vs. Proposed E-CPP Framework}
+\label{tab:startups}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{1.85cm}p{2.25cm}p{2.0cm}p{2.05cm}@{}}
+\toprule
+\textbf{Platform / Category} & \textbf{Core Capability} & \textbf{Battery / Height / Auto} & \textbf{Identified Operational Gap} \\
+\midrule
+Garuda, IoTech, Marut, Thanos, Dhaksha & 10--16~L spraying, IFFCO Nano Urea, Drone Didi & Hot-swap LiPo banks; terrain radar; preset waypoints & Manual/flat sweeps; no Single-Dock queue or solver switching \\
+General Aeronautics (Krishak) & 10--16~L VRA + AgriApp/Hub control & Basic VRA flow + GNSS waypoint plans & No coupled wind/slope/payload oracle or maze optimization \\
+BharatRohan, Skylark, Asteria & Hyperspectral / NDVI analytics & Cloud GIS analytics; SfM photogrammetry & Mapping isolated from spraying; no auto-compiled routes \\
+DJI Agras T40 / T50 (Global) & 40--50~L heavy block spraying & Phased-array radar + binocular 3D; closed planner & Oversized for $<2$~ha Indian parcels; closed routing \\
+\textbf{Proposed E-CPP Framework} & \textbf{6-Solver Suite + 8 Farms + MAVLink} & \textbf{4 top-down CHM modes; charge+refill; 1-Dock} & \textbf{Unified Sense--Map--Optimize--Spray + 100\% coverage} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Mathematical Formulation and Physics}
+\subsection{Top-Down Canopy and Crop Height Estimation}
+Inside dense crop rows, oblique side views suffer severe inter-row occlusion. Consider a survey UAV flying at absolute RTK-GNSS altitude $H_{\mathrm{RTK}}(i)$ above mean sea level (m), corresponding to ground-relative survey height $H_{\mathrm{AGL}}(i) = H_{\mathrm{RTK}}(i) - \mathrm{DTM}(i)$ above bare-earth Digital Terrain Model elevation $\mathrm{DTM}(i)$ (m). Plant height is estimated strictly from nadir observations using four modeled sensors~\cite{b22,b23}:
+
+1)~\emph{Multi-Return Top-Down LiDAR:} First laser pulses reflect off upper leaves ($\mathrm{DSM}_{1\mathrm{st}}$) while last returns penetrate canopy gaps to bare soil ($\mathrm{DTM}_{\mathrm{last}}$):
+\begin{equation}
+\mathrm{CHM}_{\mathrm{LiDAR}}(i) = \mathrm{DSM}_{1\mathrm{st}}(i) - \mathrm{DTM}_{\mathrm{last}}(i) = \frac{c_0\,(t_{\mathrm{last}} - t_{\mathrm{first}})}{2},
+\label{eq:lidar}
+\end{equation}
+where $c_0 \approx 2.998\times 10^8$~m/s is the speed of light and $t_{\mathrm{last}}-t_{\mathrm{first}}$ is pulse return separation (s).
+
+2)~\emph{Top-Down RGB SfM Overlap Parallax:} Overlapping nadir frames (75--85\% overlap) separated by stereo baseline $B$ (m) with focal length $f_{\mathrm{px}}$ (px) reconstruct vertical camera-to-canopy distance $Z(i)$ (m) from horizontal pixel disparity $\Delta p_x(i)$ (px), yielding canopy top $\mathrm{DSM}(i)=H_{\mathrm{RTK}}(i)-Z(i)$:
+\begin{equation}
+Z(i) = \frac{B f_{\mathrm{px}}}{\Delta p_x(i)},\quad \mathrm{CHM}_{\mathrm{SfM}}(i) = \big(H_{\mathrm{RTK}}(i) - Z(i)\big) - \mathrm{DTM}(i).
+\label{eq:sfm}
+\end{equation}
+
+3)~\emph{Pre-Sowing $\mathrm{DTM}_0$ + Downward ToF/Radar:} A Day-0 bare-earth flight stores $\mathrm{DTM}_0(i)$ (or interpolates from bare tractor furrows); an in-season downward range $d_{\mathrm{ToF}}(i)$ (m) from $H_{\mathrm{RTK}}(i)$ gives:
+\begin{equation}
+\mathrm{CHM}_{\mathrm{ToF}}(i) = \big(H_{\mathrm{RTK}}(i) - d_{\mathrm{ToF}}(i)\big) - \mathrm{DTM}_0(i).
+\label{eq:tof}
+\end{equation}
+
+4)~\emph{Solar Shadow Inversion:} From a single nadir image at known solar elevation angle $\alpha_{\mathrm{sun}}$, visible cast shadow length $L_{\mathrm{shad}}(i)$ (m) yields $\mathrm{CHM}_{\mathrm{shad}}(i)=L_{\mathrm{shad}}(i)\tan(\alpha_{\mathrm{sun}})$. Computed $\mathrm{CHM}(i)$ classifies each cell into bare soil ($<0.35$~m), ground crop ($0.35\text{--}1.44$~m, tier $c_i=0$), mid-shrub ($1.45\text{--}2.29$~m, $c_i=1$, $1.5\times$ dose), sprayable orchard tree ($2.30\text{--}3.19$~m, $c_i=2$, $2.0\times$ dose), or tall keep-out windbreak ($\ge 3.20$~m), setting safe terrain-following spray altitude $Z_{\mathrm{spray}}(i)=\mathrm{DTM}(i)+\mathrm{CHM}(i)+1.5$~m across Day-0 to Day-90 growth stages.
+
+\subsection{Spatial Grid, Coupled Energy, and Drift Physics}
+An agricultural parcel is discretized as a 4-connected $N_x \times N_y$ grid graph $\mathcal{G}=(\mathcal{V},\mathcal{E})$ ($N_x=N_y=40$, $|\mathcal{V}|=1,600$ cells, default $5$~m/cell). Each cell $i\in\mathcal{V}$ belongs to target crop cells $\mathcal{V}_{\mathrm{crop}}$, keep-out obstacle cells $\mathcal{V}_{\mathrm{obs}}$ (No-Fly Zones, tall windbreaks $\ge 3.2$~m, pylons, boulders, or protected crops), $3\times 3$ charging/refill docking hubs, or traversable fallow tracks/pre-treated corridors. Each crop cell specifies VRA dosage $d_i\in[0.5,3.0]$~L, priority $p_i\in\{1,2,3\}$, terrain elevation level $z_i\in\{0,\dots,6\}$, and canopy tier $c_i\in\{0,1,2\}$, giving discrete flight elevation level $\ell_i=z_i+c_i$. A fleet of $K\in\{1,\dots,4\}$ UAVs launches from $D\in\{1,4\}$ docks with battery capacity $B_{\max}=170$~E (dimensionless energy units), tank capacity $Q_{\max}=80$~L, and pad capacity $C_{\mathrm{pad}}\in\{1,2\}$. Stepping from $i$ to $j$ with heading $\theta_{\mathrm{next}}$, yaw turns $\Delta\theta\in\{0,1,2\}$, and tank fill ratio $\rho_u=Q_u/Q_{\max}$, the anisotropic wind/weather multiplier ($w\in[0,0.48]$, thermal drag $\gamma_{\mathrm{wx}}\ge 1.0$) is:
+\begin{equation}
+m_w(\theta) = \gamma_{\mathrm{wx}}\cdot\begin{cases}
+\max(0.5,\, 1.0 - 0.65w) & \text{tailwind},\\
+1.0 + 0.10w & \text{crosswind},\\
+1.0 + 1.25w & \text{headwind}.
+\end{cases}
+\label{eq:wind}
+\end{equation}
+
+With level climb $\Delta\ell=\ell_j-\ell_i$, slope energy is $E_{\mathrm{slope}}=E_{\mathrm{climb}}\Delta\ell$ ($\Delta\ell>0$) or $-0.15E_{\mathrm{climb}}|\Delta\ell|$ ($\Delta\ell<0$), $E_{\mathrm{climb}}=0.9$~E/level. Setting $E_{\mathrm{base}}=\max(0.35E_{\mathrm{move}},\, E_{\mathrm{move}}m_w(\theta_{\mathrm{next}})+E_{\mathrm{slope}})$, $E_{\mathrm{move}}=1.0$~E, payload factor $\alpha_p=0.28$, turn penalty $E_{\mathrm{turn}}=1.5$~E, and pump cost $E_{\mathrm{spray}}=0.25$~E/L, step energy is:
+\begin{equation}
+E_{\mathrm{step}}(i,j,\rho_u) = E_{\mathrm{base}}(1+\alpha_p\rho_u) + E_{\mathrm{turn}}\Delta\theta + E_{\mathrm{spray}}d_j s_{u,j},
+\label{eq:step_energy}
+\end{equation}
+where $s_{u,j}\in\{0,1\}$ denotes spraying on entry, and dock hovering burns $E_{\mathrm{hover}}=0.8\,\gamma_{\mathrm{hov}}$~E/tick. Spray drift fraction $\delta_j$ couples wind alignment, weather drift factor $\gamma_{\mathrm{drift}}$, true canopy height $\mathrm{CHM}_j$, and top-down CHM estimation error $\epsilon_j=|\widehat{\mathrm{CHM}}_j-\mathrm{CHM}_j|$:
+\begin{equation}
+\delta_j = \min\!\big(0.50,\; b_w\,\gamma_{\mathrm{drift}}(1+0.06\,\mathrm{CHM}_j) + 0.08\,\epsilon_j\big),
+\label{eq:drift}
+\end{equation}
+where $b_w=0.08w$ (crosswind) and $0.24w$ (head/tailwind), penalizing inaccurate height sensors.
+
+\subsection{Realistic Battery Charging, Chemical Refill, and ILP}
+Each dock visit computes proportional battery service $T_{\mathrm{batt}}$ and tank pump duration $T_{\mathrm{tank}}$ from depleted energy $B_{\mathrm{used}}=B_{\max}-B_u$ and liquid $Q_{\mathrm{used}}=Q_{\max}-Q_u$:
+\begin{equation}
+T_{\mathrm{batt}} = \begin{cases} T_{\mathrm{swap}}, & \text{hot-swap mode},\\ \lceil B_{\mathrm{used}}/r_{\mathrm{chg}} \rceil, & \text{fast-charge mode},\end{cases}\quad
+T_{\mathrm{tank}} = \left\lceil\frac{Q_{\mathrm{used}}}{r_{\mathrm{pump}}}\right\rceil,
+\label{eq:dock_times}
+\end{equation}
+with defaults $r_{\mathrm{chg}}=14$~E/tick, $T_{\mathrm{swap}}=6$~ticks, $r_{\mathrm{pump}}=8$~L/tick, hose-priming $T_{\mathrm{prime}}=2$~ticks, and $2.0$~s/tick wall-clock conversion. Turnaround is $T_{\mathrm{svc}}^{\parallel}=\max(T_{\mathrm{batt}},T_{\mathrm{tank}})+T_{\mathrm{prime}}$ in parallel mode or $T_{\mathrm{svc}}^{\mathrm{seq}}=T_{\mathrm{batt}}+T_{\mathrm{tank}}+T_{\mathrm{prime}}$ in sequential mode. Using binary variables $x_{u,i,j,t}$, $s_{u,i,t}$, $r_{u,d,t}$, and $w_{u,t}$ for flight, spraying, dock servicing, and hover-wait at tick $t$, the ILP minimizes fleet energy:
+\begin{equation}
+\min \sum_{u=1}^{K}\sum_{t=1}^{T}\!\left(\sum_{(i,j)\in\mathcal{E}}E_{\mathrm{step}}(i,j,\rho_{u,t})x_{u,i,j,t} + E_{\mathrm{hover}}w_{u,t}\right)
+\label{eq:ilp_obj}
+\end{equation}
+subject to 100\% crop coverage ($\sum_{u,t}s_{u,i,t}=1\;\forall i\in\mathcal{V}_{\mathrm{crop}}$), obstacle avoidance ($x_{u,i,j,t}=0\;\forall i\text{ or }j\in\mathcal{V}_{\mathrm{obs}}$), RTL energy guard ($B_{u,t}\ge E_{\mathrm{RTL}}(v_{u,t},\theta_{u,t},\rho_{u,t})$ where $v_{u,t}\in\mathcal{V}$ is UAV position), tank conservation ($Q_{u,t+1}=Q_{u,t}-\sum_{j\in\mathcal{V}}d_j s_{u,j,t+1}$ in flight; $Q_{\max}$ after refill), and dock pad concurrency ($\sum_{u=1}^K r_{u,d,t}\le C_{\mathrm{pad}}\;\forall d,t$).
+
+\subsection{NP-Completeness and Optimal Portfolio Regret}
+\textbf{Theorem~1:} \emph{The decision version of E-CPP ($\mathrm{E\text{-}CPP}_{\mathrm{dec}}$) is NP-complete.}
+
+\emph{Proof:} (1)~Membership in NP: Validating $K$-UAV trajectories over horizon $T$ takes $O(K\cdot T)$ time. (2)~Reduction ($\mathrm{Grid\text{-}HC}\le_P \mathrm{E\text{-}CPP}_{\mathrm{dec}}$): Itai et~al.~\cite{b7} proved Grid Hamiltonian Cycle is NP-complete. Embedding $G=(V_G,E_G)$ into an $N_x\times N_y$ grid with $K=1$, $B_{\max}=Q_{\max}=\infty$, $w=0$, $E_{\mathrm{move}}=1$, $E_{\mathrm{turn}}=E_{\mathrm{spray}}=0$, and threshold $E^*=|V_G|$, a closed tour achieves energy $\le|V_G|$ iff it visits every vertex once with zero revisits, yielding a Hamiltonian Cycle in $G$. Finite $Q_{\max}$ and VRA hotspots further generalize 0/1 Knapsack and Capacitated VRP.~\hfill$\square$
+
+Given a farm dataset suite $\mathcal{D}$ and oracle energy $E^*(d)=\min_{a\in\mathcal{A}}E_a(d)$, the optimal $k$-algorithm portfolio $S_k^*\subseteq\mathcal{A}$ ($|S_k^*|=k$) minimizes mean energy regret:
+\begin{equation}
+S_k^* = \arg\min_{S\subseteq\mathcal{A},\,|S|=k}\;\frac{1}{|\mathcal{D}|}\sum_{d\in\mathcal{D}}\frac{\min_{a\in S}E_a(d)-E^*(d)}{E^*(d)}.
+\label{eq:portfolio}
+\end{equation}
+
+\section{System Architecture and Algorithms}
+\subsection{End-to-End Pipeline and Hardware Drone I/O Bridge}
+Fig.~\ref{fig:pipeline} shows the 12-stage architecture across three layers. In Phase~1, a sensor UAV (either the \emph{Same Drone} before tank refit or a \emph{Collaborative Fleet} of $1\text{--}4$ UAVs) sweeps the field at $12$~m AGL ($5\times 5$ cell swath), computing per-cell $\mathrm{CHM}$ via (\ref{eq:lidar})--(\ref{eq:tof}) and compiling prescriptions for Fertilizer, Pesticide, or Weedicide (with optional downwind drift buffering). The \emph{Drone Hardware I/O Bridge} links simulation to physical autopilots across four stages: (1)~\emph{Survey Mission Out}, exporting QGroundControl (\texttt{.plan}) and MAVLink (\texttt{.waypoints}) survey passes with camera/LiDAR distance triggers (MAVLink ID~206); (2)~\emph{Telemetry In}, ingesting raw GPS/DTM/DSM/ToF/NDVI JSON or CSV logs; (3)~\emph{Process \& Optimize}, reconstructing the grid and ranking six solvers; and (4)~\emph{Spray Dispatch Out}, outputting per-UAV \texttt{.plan}/\texttt{.waypoints} files with variable-rate servo valve PWM ($1100\text{--}1950\,\mu\mathrm{s}$, MAVLink ID~183).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig1_pipeline.pdf}
+\caption{End-to-end 2-phase Sense--Map--Optimize--Spray architecture with realistic dock servicing and 4-stage MAVLink/QGroundControl Drone I/O Bridge.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Safety Oracle, Dock Scheduler, and Six DAA Paradigms}
+Multi-source Reverse Dijkstra precomputes the $4|\mathcal{V}|=6,400$ state space $(i,\theta)$ so UAVs query exact return bounds $E_{\mathrm{RTL}}(i,\theta,\rho_u)=E_{\mathrm{bare}}(i,\theta)(1+\alpha_p\rho_u)$ in $O(1)$ time. Returning UAVs reserve predicted intervals $[\mathrm{ETA},\,\mathrm{ETA}+\widehat{T}_{\mathrm{svc}}]$ across $C_{\mathrm{pad}}$ pads, adding queue penalty $2w_{\mathrm{wait}}E_{\mathrm{hover}}$. Table~\ref{tab:algos} lists the six evaluated deterministic planners: \emph{Greedy Baseline} (Nearest-Neighbor + BFS), \emph{Boustrophedon Sweep} (Divide-and-Conquer Spatial Bisection + Dijkstra), \emph{A* Backtrack} (Warnsdorff DFS + heading-aware A*), \emph{DP Held-Karp} (0/1 Knapsack + Bitmask TSP DP over cluster batch size $K_c\le 12$ and discretized tank $W_q=10Q_{\max}$), \emph{Proposed Flow-STC} (Edmonds-Karp Max-Flow/Min-Cut + DARP + Prim's MST-STC + Dock Scheduler), and \emph{TSP 2-Opt VRA} (Christofides-style MST + odd-node matching + $I=3$ deterministic 2-Opt passes over $S$ contour strips).
+
+\begin{table}[t]
+\centering
+\caption{Six Evaluated Algorithmic Paradigms and Complexity}
+\label{tab:algos}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Algorithm Name} & \textbf{DAA Paradigm} & \textbf{Asymptotic Time} \\
+\midrule
+Greedy Baseline & Nearest-Nbr + BFS & $O(|\mathcal{V}|+|\mathcal{E}|)$/step \\
+Boustrophedon Sweep & D\&C + Dijkstra & $O(|\mathcal{V}|\log|\mathcal{V}|)$ \\
+A* Backtrack & Warnsdorff DFS + Heading A* & $O(4|\mathcal{V}|\log 4|\mathcal{V}|)$ \\
+DP Held-Karp & 0/1 Knapsack + Held-Karp DP & $O(K_c^2 2^{K_c}+K_c W_q)$ \\
+Proposed Flow-STC & Max-Flow + DARP + MST-STC & $O(|\mathcal{V}||\mathcal{E}|^2+|\mathcal{V}|\log|\mathcal{V}|)$ \\
+TSP 2-Opt VRA & Prim's MST + Match + 2-Opt & $O(|\mathcal{V}|^2+I\cdot S)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Experimental Results and Dataset Evaluation}
+\subsection{15-Seed Diagnostic Topologies (Realistic Refill Physics)}
+Evaluated deterministically via Mulberry32 PRNG across Headless TypeScript and ISO~C++14 over 15 seeds $\times$ 5 topologies ($450$ runs, $K=4$, $w=0.30$ East, $B_{\max}=170$~E, $Q_{\max}=80$~L) under realistic parallel charging/refilling ($r_{\mathrm{chg}}=14$~E/tick, $r_{\mathrm{pump}}=8$~L/tick, $T_{\mathrm{prime}}=2$), all six solvers enforced 100.0\% coverage (Table~\ref{tab:bench}). DP Held-Karp ($1877.8$~E, $+21.5\%$) and Boustrophedon Sweep ($1879.0$~E, $+21.4\%$) lead Open Acreage; Proposed Flow-STC wins Structured Orchard ($1584.5$~E, $9.4\%$ revisit, $96.8\%$ spray efficiency); DP Held-Karp wins Patchy Hotspots ($961.3$~E, $55.9$~ticks hotspot SLA); A* Backtrack wins Terraced Maze ($2785.3$~E, $+8.6\%$); and TSP 2-Opt VRA wins Sloped VRA Terrain ($2977.3$~E, $+3.2\%$).
+
+\begin{table}[t]
+\centering
+\caption{15-Seed Benchmark Across 5 Diagnostic Topologies (450 Runs, 100\% Coverage)}
+\label{tab:bench}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+\textbf{Topology} & \textbf{Winning Algorithm} & \textbf{Energy} & \textbf{Saved} & \textbf{Turns} & \textbf{Rev\%} \\
+\midrule
+Open Acreage & DP Held-Karp / Sweep & 1877.8 & +21.5\% & 151 & 13.1\% \\
+Structured Orchard & Proposed Flow-STC & 1584.5 & +2.3\% & 159 & 9.4\% \\
+Patchy Hotspots & DP Held-Karp & 961.3 & +2.9\% & 116 & 6.3\% \\
+Terraced Maze & A* Backtrack & 2785.3 & +8.6\% & 376 & 26.0\% \\
+Sloped VRA Terrain & TSP 2-Opt VRA & 2977.3 & +3.2\% & 250 & 18.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{8-Farm Dataset Suite and Optimal Algorithm Portfolio}
+We evaluated all 6 solvers across 8 curated $40\times 40$ farm datasets (48 runs, 100.0\% coverage) spanning Indian 1-Dock paddy ($\mathrm{CHM}_{\mathrm{avg}}=0.60$~m), commercial wheat ($0.61$~m), citrus orchard CHM ($1.35$~m), WeedMap-style sugarbeet weeds ($0.43$~m), tomato blight plots ($0.31$~m), Western Ghats terraces ($0.90$~m), steep vineyard slopes ($0.72$~m), and mixed agroforestry ($1.36$~m), alongside an external JSON/CSV/ESRI ASCII DEM (\texttt{.asc}) importer with automatic $40\times 40$ resampling (Table~\ref{tab:datasets}, Fig.~\ref{fig:results}). Solving (\ref{eq:portfolio}) yields a clear portfolio progression: $k=1$ (A* Backtrack) captures 99.00\% of oracle performance ($1.00\%$ mean regret, $3.97\%$ max regret, $+6.6\%$ avg saved vs.\ Greedy Baseline); $k=2$ (Boustrophedon Sweep + A* Backtrack) captures 99.49\% ($0.51\%$ mean, $3.49\%$ max regret, $+7.0\%$ saved); $k=3$ (Greedy Baseline + Boustrophedon Sweep + A* Backtrack) captures \textbf{99.93\%} ($0.07\%$ mean regret, $0.56\%$ max regret, $+7.5\%$ avg saved); and $k=4$ (+ TSP 2-Opt VRA) reaches 100.00\% zero-regret optimality.
+
+Examining individual farms highlights distinct energy--time trade-offs driven by canopy height, slope, and prescription sparsity. On broadcast fertilizer farms, Greedy Baseline achieves the shortest wall-clock makespan on Paddy (11m\,54s), Wheat (11m\,24s), Citrus Orchard (10m\,58s), and Terraces (12m\,22s) by minimizing idle transit gaps, whereas Boustrophedon Sweep (Smallholder Paddy, $+4.1\%$) and A* Backtrack (Wheat $+7.8\%$, Citrus $+2.9\%$, Terraces $+6.2\%$) extract significantly lower energy by minimizing sharp $90^\circ$ turns and uphill climbs. On severe relief and cluttered agroforestry (\emph{Vineyard Slope} and \emph{Mixed Agroforestry}), A* Backtrack simultaneously wins both lowest energy ($+15.1\%$ and $+20.7\%$) and fastest makespan (13m\,28s and 1m\,28s), because Warnsdorff heading continuity avoids stall-inducing vertical oscillations around contour bunds and water-tower keep-out zones. Furthermore, spot-targeted pesticide interventions (Tomato Blight and Mixed Agroforestry) cut total mission energy ($289.3\text{--}326.3$~E) and wall-clock flight time (1m\,16s--1m\,28s) by more than $7\times$ relative to full-field fertilizer passes ($2217.4\text{--}2492.9$~E, 10m\,58s--13m\,28s), quantifying the operational savings of integrated VRA prescription mapping.
+
+\begin{table}[t]
+\centering
+\caption{8-Farm Dataset Benchmark (48 Runs, 100\% Coverage, Wall-Clock Time)}
+\label{tab:datasets}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+\textbf{Farm Dataset (Mode / Dock)} & \textbf{Winner (Energy)} & \textbf{Energy} & \textbf{Saved} & \textbf{Fastest} \\
+\midrule
+Smallholder Paddy (Fert, 1-Dock) & Boustrophedon Sweep & 2217.4 & +4.1\% & 11m\,54s \\
+Commercial Wheat (Fert, 4-Dock) & A* Backtrack & 2219.6 & +7.8\% & 11m\,24s \\
+Citrus Orchard CHM (Fert, 4-Dock) & A* Backtrack & 2263.0 & +2.9\% & 10m\,58s \\
+Sugarbeet Weeds (Weed, 4-Dock) & Greedy Baseline & 2235.0 & +0.0\% & 11m\,42s \\
+Tomato Blight (Pest, 4-Dock) & TSP 2-Opt VRA & 289.3 & +3.7\% & 1m\,16s \\
+Western Ghats Terraces (Fert, 4-Dock) & A* Backtrack & 2421.9 & +6.2\% & 12m\,22s \\
+Vineyard Slope (Fert, 4-Dock) & A* Backtrack & 2492.9 & +15.1\% & 13m\,28s \\
+Mixed Agroforestry (Pest, 4-Dock) & A* Backtrack & 326.3 & +20.7\% & 1m\,28s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig2_results.pdf}
+\caption{(a) 15-seed energy savings across 5 diagnostic topologies; (b) 8-farm dataset portfolio regret curve showing 99.93\% oracle capture at $k=3$.}
+\label{fig:results}
+\end{figure}
+
+\subsection{Top-Down CHM Sensors, Single-Dock Contention, and Verification}
+Fig.~\ref{fig:chm} and Table~\ref{tab:sensors_dock} quantify top-down height accuracy and Single-Dock scheduling. On Open Acreage (seed~91), Multi-Return LiDAR achieves $\mathrm{RMSE}=0.023$~m ($92.94\%$ spray efficiency, $55.88$~L drift loss), outperforming Day-0 $\mathrm{DTM}_0$+ToF ($0.034$~m), RGB SfM ($0.051$~m), and Solar Shadow ($0.112$~m, $61.11$~L drift). Under Single-Dock 3-UAV contention ($B_{\max}=150$~E, $Q_{\max}=60$~L), Proposed Flow-STC cuts total energy by \textbf{22.5\%} ($2027.4$~E vs. $2614.8$~E), reduces mission time from 18m\,42s to 15m\,44s, and slashes hover-wait ticks by \textbf{74.1\%} ($15$ vs. $58$). Across 23 headless verification suites, all 100\% invariants pass, including Day-0 ($0.13$~m) to Day-90 ($0.71$~m) growth, downwind buffering (4 cells), Storm Auto-RTL, collaborative 4-UAV Phase-1 mapping ($104$ vs. $354$ ticks, $3.4\times$ speedup), and the 4-stage Drone I/O Bridge.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig3_chm_sensors.pdf}
+\caption{(a) Top-down $\mathrm{CHM}=\mathrm{DSM}-\mathrm{DTM}$ transect profile and $Z_{\mathrm{spray}}$ clearance; (b) RMSE and spray efficiency across the four top-down sensors.}
+\label{fig:chm}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Top-Down Sensor Accuracy and Single-Dock 3-UAV Contention Results}
+\label{tab:sensors_dock}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Sensor / Single-Dock Experiment} & \textbf{RMSE / Energy} & \textbf{Eff\% / Time} & \textbf{Drift / Wait} \\
+\midrule
+Multi-Return LiDAR (Seed 91) & 0.023 m & 92.94\% & 55.88 L drift \\
+Day-0 $\mathrm{DTM}_0$ + ToF (Seed 91) & 0.034 m & 92.87\% & 56.48 L drift \\
+RGB SfM Parallax (Seed 91) & 0.051 m & 92.76\% & 57.38 L drift \\
+Solar Shadow (Seed 91) & 0.112 m & 92.28\% & 61.11 L drift \\
+\midrule
+Single-Dock Greedy Baseline (Parallel) & 2614.8 E & 18m\,42s & 58 wait ticks \\
+Single-Dock Proposed Flow-STC (Parallel) & \textbf{2027.4 E} & \textbf{15m\,44s} & \textbf{15 wait ticks} \\
+Single-Dock Proposed Flow-STC (Sequential) & \textbf{1905.0 E} & 16m\,06s & 38 wait ticks \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion and Future Scope}
+We presented an integrated, dual-runtime framework for Energy-Aware, Refill-Constrained Multi-UAV Coverage Path Planning tailored to Indian smallholder and commercial precision agriculture. Addressing key operational gaps in current Indian and global drone ecosystems, we unified four top-down $\mathrm{CHM}=\mathrm{DSM}-\mathrm{DTM}$ height estimators, a two-phase autonomous Sense--Map--Optimize--Spray pipeline, separated battery charging and chemical tank refill timing under Single-Dock contention, a MAVLink/QGroundControl Drone I/O Command Bridge, and an 8-farm dataset portfolio optimizer. Empirical results across 450 synthetic runs, 48 dataset evaluations, and 23 verification suites confirm 100.0\% crop coverage, 22.5\% energy and 74.1\% hover-wait reductions on Single-Dock fleets, and 99.93\% oracle capture from a 3-algorithm portfolio. Future work will address: (1)~hardware-in-the-loop (PX4 SITL / ArduPilot) telemetry calibration against real flight power logs; (2)~multi-day field trials using real orthomosaic GeoTIFF/DEM rasters from Indian FPOs; (3)~statistical Wilcoxon significance testing across 30+ seeds and exact small-scale ILP optimality gaps; and (4)~coordinated mobile ground refill rovers for ultra-large contiguous parcels.
+
+\section*{Acknowledgment}
+The authors gratefully acknowledge the Department of Computer Engineering, Vishwakarma Institute of Technology, Pune, for academic guidance and research support.
+
+\IEEEtriggeratref{12}
+\begin{thebibliography}{00}
+\bibitem{b1} H. Choset, ``Coverage of known spaces: The boustrophedon cellular decomposition,'' \emph{Auton. Robots}, vol. 9, no. 3, pp. 247--253, 2000.
+\bibitem{b2} Y. Gabriely and E. Rimon, ``Spiral-STC: An on-line coverage algorithm of grid environments by a mobile robot,'' in \emph{Proc. IEEE ICRA}, 2002, pp. 954--960.
+\bibitem{b3} N. Hazon and G. A. Kaminka, ``On redundancy, efficiency, and robustness in coverage for multiple robots,'' \emph{Robot. Auton. Syst.}, vol. 56, no. 12, pp. 1102--1114, 2008.
+\bibitem{b4} A. C. Kapoutsis, S. A. Chatzichristofis, and E. B. Kosmatopoulos, ``DARP: Divide areas algorithm for optimal multi-robot coverage path planning,'' \emph{J. Intell. Robot. Syst.}, vol. 86, no. 3, pp. 663--680, 2017.
+\bibitem{b5} C. Di Franco and G. Buttazzo, ``Coverage path planning for UAVs photogrammetry with energy and resolution constraints,'' \emph{J. Intell. Robot. Syst.}, vol. 83, no. 3, pp. 445--462, 2016.
+\bibitem{b6} B. L. Golden and R. T. Wong, ``Capacitated arc routing problems,'' \emph{Networks}, vol. 11, no. 3, pp. 305--315, 1981.
+\bibitem{b7} A. Itai, C. H. Papadimitriou, and J. L. Szwarcfiter, ``Hamilton paths in grid graphs,'' \emph{SIAM J. Comput.}, vol. 11, no. 4, pp. 676--686, 1982.
+\bibitem{b8} T. M. Cabreira, C. Di Franco, P. R. Ferreira, and G. C. Buttazzo, ``Energy-aware spiral coverage path planning for UAV photogrammetric applications,'' \emph{IEEE Robot. Autom. Lett.}, vol. 3, no. 4, pp. 3662--3668, 2018.
+\bibitem{b9} M. Coombes, W.-H. Chen, and C. Liu, ``Fixed wing UAV survey coverage path planning in wind for improving existing ground control station software,'' in \emph{Proc. 37th Chin. Control Conf. (CCC)}, 2018, pp. 9820--9825.
+\bibitem{b10} T. M. Cabreira, L. B. Brisolara, and P. R. Ferreira Jr., ``Survey on coverage path planning with unmanned aerial vehicles,'' \emph{Drones}, vol. 3, no. 1, Art. no. 4, 2019.
+\bibitem{b11} T. M. Cabreira et~al., ``Grid-based coverage path planning with minimum energy over irregular-shaped areas with UAVs,'' in \emph{Proc. ICUAS}, 2019, pp. 758--767.
+\bibitem{b12} M. Theile et~al., ``UAV coverage path planning under varying power constraints using deep reinforcement learning,'' in \emph{Proc. IEEE/RSJ IROS}, 2020, pp. 1444--1449.
+\bibitem{b13} G. Fevgas, T. Lagkas, V. Argyriou, and P. Sarigiannidis, ``Coverage path planning methods focusing on energy efficient and cooperative strategies for unmanned aerial vehicles,'' \emph{Sensors}, vol. 22, no. 3, Art. no. 1235, 2022.
+\bibitem{b14} J. Chen, M. Li, and Y. He, ``Multi-UAV multi-region coverage path planning based on minimum consumption ratio,'' \emph{Aerospace}, vol. 10, no. 1, 2023.
+\bibitem{b15} Y. Fu, Z. Zhang, Y. Wang, et~al., ``Agricultural UAV path planning based on deep reinforcement learning and energy constraints,'' \emph{Agriculture}, vol. 15, no. 9, Art. no. 943, 2025.
+\bibitem{b16} Y. Hu et~al., ``Complete coverage path planning for UAVs in 3D terrain and wind field,'' \emph{Syst. Eng. Electron.}, vol. 47, no. 7, pp. 2349--2356, 2025.
+\bibitem{b17} Press Information Bureau (PIB), ``Central Sector Scheme: Namo Drone Didi for empowering Women SHGs,'' Govt. of India, 2024.
+\bibitem{b18} IFFCO, ``Nano Urea Liquid \& Drone-Assisted Foliar Fertilization Trials,'' Indian Farmers Fertiliser Cooperative Ltd., Tech. Rep., 2024.
+\bibitem{b19} Ministry of Agriculture \& Farmers Welfare, ``Standard Operating Procedures (SOP) for Use of Drones in Pesticide and Nutrient Application,'' Govt. of India, 2023.
+\bibitem{b20} R. K. Pathak et~al., ``Adoption and constraints of agricultural drone spraying in fragmented Indian smallholder farms,'' \emph{J. Community Mobilization Sustain. Dev.}, 2024.
+\bibitem{b21} I. Sa et~al., ``WeedMap: A large-scale semantic weed mapping framework using aerial multispectral imaging and deep neural network for precision farming,'' \emph{Remote Sens.}, vol. 10, no. 9, Art. no. 1423, 2018.
+\bibitem{b22} S. Bates et~al., ``Comparison of UAV LiDAR and photogrammetry for crop canopy height estimation across growth stages,'' \emph{Remote Sens.}, 2021.
+\bibitem{b23} M. Malambo et~al., ``Multitemporal field-based plant height estimation using 3D point clouds generated from small UAS imagery,'' \emph{Int. J. Appl. Earth Obs. Geoinf.}, vol. 64, pp. 31--42, 2018.
+\bibitem{b24} ICAR-CIAE, ``Development and evaluation of UAV-mounted electrostatic and variable-rate spraying systems for Indian crops,'' ICAR Tech. Bull., 2024.
+\end{thebibliography}
+
+\end{document}
